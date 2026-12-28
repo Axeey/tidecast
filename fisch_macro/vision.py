@@ -712,30 +712,49 @@ def detect_shake_button(
     shake_color: ColorSpec,
     min_blob_pixels: int = 18,
     grid_cell: int = 24,
+    exclude_points: Optional[list[Tuple[int, int]]] = None,
+    exclude_radius: int = 38,
 ) -> ShakeDetection:
     """
     Locate the Fisch Shake UI button inside the Shake ROI.
-    Uses calibrated shake_color plus bright-neutral fallback, rejects giant uniform
-    white sky/cloud sheets, and prioritizes compact white button clusters containing
+    Uses calibrated shake_color plus shaded/night bright-neutral fallback, masks out
+    blacklisted static spots (e.g. white avatars/rocks that didn't disappear when clicked),
+    rejects giant uniform sky/cloud sheets, and prioritizes compact button blobs with
     dark interior text ('Shake').
     """
     if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 4 or frame_bgr.shape[1] < 4:
         return ShakeDetection(found=False)
 
+    h, w = frame_bgr.shape[:2]
     cmin = np.min(frame_bgr, axis=2)
     cmax = np.max(frame_bgr, axis=2)
     sat = cmax.astype(np.int16) - cmin.astype(np.int16)
 
-    mask = color_mask_bgr(frame_bgr, shake_color) | ((cmin >= 235) & (sat <= 20))
+    # Calibrated color OR crisp bright-neutral button fill (tolerates mild night/cave shading)
+    mask = color_mask_bgr(frame_bgr, shake_color) | ((cmin >= 222) & (sat <= 26))
+
+    # Mask out previously blacklisted static background spots (avatars, rocks, HUD icons)
+    if exclude_points:
+        r2 = exclude_radius * exclude_radius
+        for ex, ey in exclude_points:
+            y0e = max(0, ey - exclude_radius)
+            y1e = min(h, ey + exclude_radius + 1)
+            x0e = max(0, ex - exclude_radius)
+            x1e = min(w, ex + exclude_radius + 1)
+            if y1e <= y0e or x1e <= x0e:
+                continue
+            yy, xx = np.ogrid[y0e:y1e, x0e:x1e]
+            circle = (yy - ey) ** 2 + (xx - ex) ** 2 <= r2
+            mask[y0e:y1e, x0e:x1e] &= ~circle
+
     total_hits = int(np.count_nonzero(mask))
     if total_hits < min_blob_pixels:
         return ShakeDetection(found=False, pixel_count=total_hits)
 
-    h, w = mask.shape
     if total_hits > int(h * w * 0.45):
         return ShakeDetection(found=False, pixel_count=total_hits)
 
-    dark_mask = cmax <= 135
+    dark_mask = cmax <= 140
     cell = max(8, min(grid_cell, h, w))
     gh = (h + cell - 1) // cell
     gw = (w + cell - 1) // cell
@@ -763,7 +782,8 @@ def detect_shake_button(
         n_dark = float(np.sum(grid_dark[ny0:ny1, nx0:nx1]))
         if n_cells >= 16:
             n_area = n_cells * cell_area
-            if (n_white / n_area) > 0.65 and (n_dark / n_area) < 0.015:
+            # Reject huge uniform white clouds/sky/snow sheets
+            if (n_white / n_area) > 0.62 and (n_dark / n_area) < 0.018:
                 continue
 
         ly0, ly1 = max(0, gy_i - 1), min(gh, gy_i + 2)
@@ -775,10 +795,33 @@ def detect_shake_button(
         if loc_white < min_blob_pixels:
             continue
 
+        # Measure compactness and interior contrast inside the 3x3 cell window
+        wy0, wy1 = max(0, ly0 * cell), min(h, ly1 * cell)
+        wx0, wx1 = max(0, lx0 * cell), min(w, lx1 * cell)
+        sub_w = mask[wy0:wy1, wx0:wx1]
+        sub_ys, sub_xs = np.where(sub_w)
+        if sub_ys.size < min_blob_pixels:
+            continue
+        bw = int(sub_xs.max() - sub_xs.min()) + 1
+        bh = int(sub_ys.max() - sub_ys.min()) + 1
+        bbox_area = float(max(1, bw * bh))
+        fill_density = float(sub_ys.size) / bbox_area
+        aspect = float(bw) / float(max(1, bh))
+
+        # Reject ultra-thin lines / scattered speckles (fill < 15% or extreme aspect)
+        if fill_density < 0.15 or aspect > 8.0 or aspect < 0.20:
+            continue
+
+        # Prefer compact pill/circle button shapes with dark "Shake" letters inside the white bounding box
+        in_y0, in_y1 = wy0 + int(sub_ys.min()), wy0 + int(sub_ys.max()) + 1
+        in_x0, in_x1 = wx0 + int(sub_xs.min()), wx0 + int(sub_xs.max()) + 1
+        interior_dark = int(np.count_nonzero(dark_mask[in_y0:in_y1, in_x0:in_x1]))
+        interior_dark_frac = float(interior_dark) / bbox_area
+
         capped_white = min(loc_white, cell_area * 5.0)
-        dark_frac = loc_dark / loc_area
-        text_bonus = 2.5 if (0.015 <= dark_frac <= 0.45) else 1.0
-        score = capped_white * text_bonus
+        text_bonus = 3.0 if (0.02 <= interior_dark_frac <= 0.45) else (1.4 if (0.01 <= loc_dark / loc_area <= 0.45) else 0.8)
+        shape_bonus = 1.35 if (0.65 <= aspect <= 4.5 and fill_density >= 0.35) else 1.0
+        score = capped_white * text_bonus * shape_bonus
         if score > best_score:
             best_score = score
             best_cell = (gy_i, gx_i)
@@ -798,8 +841,11 @@ def detect_shake_button(
         return ShakeDetection(found=False, pixel_count=local_count)
 
     ys, xs = np.where(local_mask)
-    rel_x = int(round(x0 + float(np.mean(xs))))
-    rel_y = int(round(y0 + float(np.mean(ys))))
+    # Use bounding-box center blended with centroid so clicks always land squarely inside the button
+    cx = 0.5 * (float(xs.min() + xs.max()) * 0.5 + float(np.mean(xs)))
+    cy = 0.5 * (float(ys.min() + ys.max()) * 0.5 + float(np.mean(ys)))
+    rel_x = int(round(x0 + cx))
+    rel_y = int(round(y0 + cy))
     return ShakeDetection(found=True, rel_x=rel_x, rel_y=rel_y, pixel_count=local_count)
 
 

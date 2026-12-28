@@ -319,22 +319,22 @@ class WindowsInputDriver:
             self.mouse_up()
 
     def move_to(self, x: int, y: int) -> None:
-        """Move cursor to (x, y) with a 1px relative nudge so Roblox registers cursor position."""
+        """Move cursor to (x, y) with a 2px reversible relative nudge so Roblox registers hover state."""
         self._user32.SetCursorPos(int(x), int(y))
-        self._send_mouse(MOUSEEVENTF_MOVE, dx=1, dy=0)
-        time.sleep(0.006)
-        self._send_mouse(MOUSEEVENTF_MOVE, dx=-1, dy=0)
+        self._send_mouse(MOUSEEVENTF_MOVE, dx=2, dy=1)
+        time.sleep(0.008)
+        self._send_mouse(MOUSEEVENTF_MOVE, dx=-2, dy=-1)
 
     def click_at(self, x: int, y: int) -> None:
         """
-        Move to (x, y), apply a 1px relative nudge so Roblox registers hover state,
-        then perform a crisp left click.
+        Move to (x, y), nudge so Roblox's 60Hz UI loop registers GuiButton hover state,
+        wait one full frame (>17ms), then perform a crisp left click.
         """
         self.move_to(x, y)
-        time.sleep(0.01)
+        time.sleep(0.022)
         self._send_mouse(MOUSEEVENTF_LEFTDOWN)
         self._mouse_down = True
-        time.sleep(0.025)
+        time.sleep(0.030)
         self._send_mouse(MOUSEEVENTF_LEFTUP)
         self._mouse_down = False
 
@@ -348,7 +348,7 @@ class WindowsInputDriver:
                 return vk
         raise ValueError(f"Unsupported key name: {key_name!r}")
 
-    def tap_key(self, key_name: str, hold_s: float = 0.025) -> None:
+    def tap_key(self, key_name: str, hold_s: float = 0.032) -> None:
         vk = self._resolve_vk(key_name)
         scan = self._user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)
         if scan:
@@ -365,7 +365,7 @@ class WindowsInputDriver:
         down_inp = _INPUT(type=INPUT_KEYBOARD, ki=down_ki)
         up_inp = _INPUT(type=INPUT_KEYBOARD, ki=up_ki)
         self._user32.SendInput(1, ctypes.byref(down_inp), ctypes.sizeof(_INPUT))
-        time.sleep(max(0.01, hold_s))
+        time.sleep(max(0.015, hold_s))
         self._user32.SendInput(1, ctypes.byref(up_inp), ctypes.sizeof(_INPUT))
 
     def release_all(self) -> None:

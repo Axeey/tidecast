@@ -134,7 +134,7 @@ class ShakeParams:
     mode: str = "auto"  # "auto" (visual click + nav fallback), "navigation", or "click"
     ui_nav_key: str = "\\"
     nav_delay_ms: int = 95
-    click_delay_ms: int = 120
+    click_delay_ms: int = 95
     timeout_s: float = 14.0
     min_blob_pixels: int = 18
 
@@ -275,7 +275,7 @@ class MacroConfig:
         default_factory=lambda: RelativeROI(x=0.140, y=0.720, w=0.720, h=0.200)
     )
     shake_roi: RelativeROI = field(
-        default_factory=lambda: RelativeROI(x=0.140, y=0.180, w=0.720, h=0.600)
+        default_factory=lambda: RelativeROI(x=0.060, y=0.120, w=0.880, h=0.720)
     )
     cast_roi: RelativeROI = field(
         default_factory=lambda: RelativeROI(x=0.530, y=0.350, w=0.050, h=0.300)

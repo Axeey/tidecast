@@ -744,22 +744,46 @@ class MacroEngine:
         with self._lock:
             self._set_state(MacroState.SHAKING, f"Shaking ({mode} mode)")
 
-        if nav_only:
-            self._input.tap_key(cfg.shake.ui_nav_key)
-            self._ui_nav_active = True
-            time.sleep(0.05)
-
         start = time.monotonic()
         last_click_at = 0.0
         last_nav_at = 0.0
+        nav_started_at = 0.0
+        nav_resynced = False
         last_visual_hit = start
         shakes_clicked = 0
+        blocked_spots: list[tuple[int, int]] = []
+        last_clicked_xy: Optional[tuple[int, int]] = None
+        same_spot_hits = 0
         confirm_count = 0
         need_confirm = max(1, cfg.timing.bar_appear_confirm_frames)
 
         # Fast first-cast check: if user forgot to equip their rod before pressing F3,
         # no Shake button will ever appear — recover automatically after 4.5s instead of 14s.
         first_cast_fast_check = (self._attempts == 1 and self._catches == 0 and not cfg.utilities.auto_equip_rod)
+
+        def _enable_ui_nav(now_t: float) -> None:
+            nonlocal nav_started_at, nav_resynced
+            if not self._ui_nav_active:
+                self._safe_tap_key(cfg.shake.ui_nav_key)
+                self._ui_nav_active = True
+                nav_started_at = now_t
+                nav_resynced = False
+                time.sleep(0.055)
+
+        def _pulse_ui_nav(now_t: float) -> None:
+            nonlocal last_nav_at, nav_started_at, nav_resynced
+            # If UI Nav ran 4.5s without a bite, re-toggle once in case focus landed on topbar/chat
+            if self._ui_nav_active and not nav_resynced and (now_t - nav_started_at) >= 4.5:
+                nav_resynced = True
+                self._safe_tap_key(cfg.shake.ui_nav_key)
+                time.sleep(0.075)
+                self._safe_tap_key(cfg.shake.ui_nav_key)
+                time.sleep(0.055)
+            if now_t - last_nav_at >= cfg.shake.nav_delay_ms / 1000.0:
+                self._input.tap_key("down")
+                time.sleep(0.035)
+                self._input.tap_key("enter")
+                last_nav_at = time.monotonic()
 
         try:
             while time.monotonic() - start < cfg.shake.timeout_s:
@@ -783,11 +807,10 @@ class MacroEngine:
 
                 now = time.monotonic()
                 if nav_only:
-                    if now - last_nav_at >= cfg.shake.nav_delay_ms / 1000.0:
-                        self._input.tap_key("down")
-                        time.sleep(0.025)
-                        self._input.tap_key("enter")
-                        last_nav_at = now
+                    # Wait briefly after cast before enabling UI Nav so the Shake button exists
+                    if (now - start) >= 0.22:
+                        _enable_ui_nav(now)
+                        _pulse_ui_nav(now)
                 else:
                     # Both "click" and "auto" modes scan visually and click the Shake button directly
                     if now - last_click_at >= cfg.shake.click_delay_ms / 1000.0:
@@ -796,29 +819,45 @@ class MacroEngine:
                             shake_frame,
                             cfg.colors.shake_button,
                             min_blob_pixels=cfg.shake.min_blob_pixels,
+                            exclude_points=blocked_spots if blocked_spots else None,
                         )
                         if shake_det.found:
+                            spot = (shake_det.rel_x, shake_det.rel_y)
+                            is_same_spot = (
+                                last_clicked_xy is not None
+                                and abs(spot[0] - last_clicked_xy[0]) <= 28
+                                and abs(spot[1] - last_clicked_xy[1]) <= 28
+                            )
+                            if is_same_spot:
+                                same_spot_hits += 1
+                                if same_spot_hits >= 2:
+                                    # Real Fisch Shake buttons vanish/relocate after clicking;
+                                    # a persistent blob is a static avatar/rock/UI element — blacklist it!
+                                    if len(blocked_spots) < 12:
+                                        blocked_spots.append(spot)
+                                    last_clicked_xy = None
+                                    same_spot_hits = 0
+                                    last_click_at = now
+                                    continue
+                            else:
+                                # Moved to a fresh coordinate -> confirmed real Shake click!
+                                same_spot_hits = 0
+                                shakes_clicked += 1
+                                last_visual_hit = now
+                                if self._ui_nav_active:
+                                    self._safe_tap_key(cfg.shake.ui_nav_key)
+                                    self._ui_nav_active = False
+
                             abs_x = shake_rect.left + shake_det.rel_x
                             abs_y = shake_rect.top + shake_det.rel_y
                             self._input.click_at(abs_x, abs_y)
-                            last_click_at = now
-                            last_visual_hit = now
-                            shakes_clicked += 1
-                            if self._ui_nav_active:
-                                self._input.tap_key(cfg.shake.ui_nav_key)
-                                self._ui_nav_active = False
+                            last_clicked_xy = spot
+                            last_click_at = time.monotonic()
 
-                    # In "auto" mode, if no visual Shake button appeared for 1.2s, also run UI Navigation backup
-                    if auto_mode and (now - last_visual_hit) >= 1.2:
-                        if not self._ui_nav_active:
-                            self._input.tap_key(cfg.shake.ui_nav_key)
-                            self._ui_nav_active = True
-                            time.sleep(0.04)
-                        if now - last_nav_at >= cfg.shake.nav_delay_ms / 1000.0:
-                            self._input.tap_key("down")
-                            time.sleep(0.025)
-                            self._input.tap_key("enter")
-                            last_nav_at = now
+                    # In "auto" mode, if no confirmed moving Shake button appeared for 1.0s, run UI Navigation backup
+                    if auto_mode and (now - last_visual_hit) >= 1.0:
+                        _enable_ui_nav(now)
+                        _pulse_ui_nav(now)
 
                 # Fast unequipped-rod recovery on first cast if nothing appeared at all
                 if (
@@ -830,9 +869,9 @@ class MacroEngine:
                     slot = cfg.utilities.rod_slot_key.strip() or "1"
                     self._log(f"No shake detected on first cast — auto-equipping rod slot {slot} and recasting")
                     if self._ui_nav_active:
-                        self._input.tap_key(cfg.shake.ui_nav_key)
+                        self._safe_tap_key(cfg.shake.ui_nav_key)
                         self._ui_nav_active = False
-                    self._input.tap_key(slot)
+                    self._safe_tap_key(slot)
                     self._sleep_interruptible(0.25)
                     return False
 
@@ -847,7 +886,7 @@ class MacroEngine:
             return False
         finally:
             if self._ui_nav_active:
-                self._input.tap_key(cfg.shake.ui_nav_key)
+                self._safe_tap_key(cfg.shake.ui_nav_key)
                 self._ui_nav_active = False
 
     def _stage_reel(self, win_rect: Rect) -> bool:

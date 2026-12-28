@@ -967,6 +967,54 @@ class TestZeroConfigAutomation(unittest.TestCase):
             self.assertEqual((app_dir / "config.json").read_text(encoding="utf-8"), '{"custom_keep": true}')
             self.assertTrue((app_dir / "profiles" / "my_rod.json").exists())
 
+    def test_shake_blacklists_static_white_avatar_and_hits_real_button(self) -> None:
+        """If a static bright white avatar sits on screen, Shake must blacklist it and click the real Shake button."""
+        cfg = MacroConfig()
+        cfg.cast.hold_ms = 30
+        cfg.cast.jitter_ms = 0
+        cfg.cast.post_cast_delay_ms = 10
+        cfg.shake.mode = "auto"
+        cfg.shake.click_delay_ms = 20
+        cfg.shake.nav_delay_ms = 30
+        cfg.shake.timeout_s = 2.0
+
+        class AvatarAndShakeCapturer:
+            def __init__(self) -> None:
+                self.win = Rect(0, 0, 1280, 720)
+            def get_primary_screen_rect(self) -> Rect:
+                return self.win
+            def grab(self, rect: Rect) -> np.ndarray:
+                frame = np.zeros((rect.height, rect.width, 3), dtype=np.uint8)
+                frame[:, :] = (120, 90, 45)
+                if rect.height > 260:  # Shake ROI
+                    # Huge bright static white avatar shirt with dark belt/outline on left
+                    frame[160:240, 220:320] = (250, 250, 250)
+                    frame[195:205, 235:305] = (30, 30, 35)
+                    # Smaller real Shake button on right with dark text
+                    frame[220:260, 760:840] = (255, 255, 255)
+                    frame[234:246, 775:825:4] = (25, 25, 30)
+                return frame
+            def close(self) -> None:
+                pass
+
+        cap = AvatarAndShakeCapturer()
+        drv = MockInputDriver(focused=True)
+        drv.window_rect = Rect(0, 0, 1280, 720)
+        engine = MacroEngine(cfg, cap, drv)
+        engine.start()
+        try:
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                clicks = [e for e in drv.events if e[0] == "click_at"]
+                # Wait until engine clicks the right-side Shake button (abs_x > 700)
+                if any(c[1] > 700 for c in clicks):
+                    break
+                time.sleep(0.02)
+            clicks = [e for e in drv.events if e[0] == "click_at"]
+            self.assertTrue(any(c[1] > 700 for c in clicks), f"Expected click on real Shake button, got: {clicks}")
+        finally:
+            engine.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
