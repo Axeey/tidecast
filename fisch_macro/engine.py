@@ -1,0 +1,947 @@
+"""Threaded Finite State Machine engine with Auto-Equip, Auto-Camera, Anti-AFK, Auto-Totem & Webhooks."""
+
+from __future__ import annotations
+
+from collections import deque
+import random
+import threading
+import time
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable, Optional, Tuple
+
+from .capture import Capturer
+from .config import MacroConfig, Rect
+from .controller import ControlDecision, PredictivePDController
+from .input_driver import InputDriver
+from .vision import BarDetection, detect_cast_fill, detect_minigame_bar, detect_shake_button
+from .webhook import DiscordWebhookNotifier
+
+
+class MacroState(str, Enum):
+    IDLE = "IDLE"
+    PAUSED = "PAUSED"
+    WAITING_FOCUS = "WAITING_FOCUS"
+    SETUP = "SETUP"
+    CASTING = "CASTING"
+    SHAKING = "SHAKING"
+    REELING = "REELING"
+    TOTEM = "TOTEM"
+    COOLDOWN = "COOLDOWN"
+
+
+@dataclass(frozen=True)
+class TelemetrySnapshot:
+    """Thread-safe snapshot consumed by the GUI dashboard and live overlay."""
+
+    state: MacroState
+    running: bool
+    paused: bool
+    mouse_down: bool
+    window_rect: Optional[Rect]
+    reel_rect: Optional[Rect]
+    shake_rect: Optional[Rect]
+    detection: Optional[BarDetection]
+    decision: Optional[ControlDecision]
+    fps: float
+    catches: int
+    lost: int
+    attempts: int
+    timeouts: int
+    streak: int
+    catches_per_hour: float
+    success_rate: float
+    avg_reel_s: float
+    uptime_s: float
+    recent_reel_times: Tuple[float, ...]
+    last_event: str
+    detected_rod: str = ""
+
+
+class MacroEngine:
+    """
+    Runs the full fishing state machine in a background thread:
+      SETUP (Auto-Equip + Auto-Camera) -> CASTING -> SHAKING -> REELING -> COOLDOWN
+    Plus scheduled Anti-AFK micro-nudges, Auto-Totem cycles, timeout recovery, and Discord webhooks.
+    """
+
+    def __init__(
+        self,
+        config: MacroConfig,
+        capturer: Capturer,
+        input_driver: InputDriver,
+        on_log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._config = config
+        self._capturer = capturer
+        self._input = input_driver
+        self._on_log = on_log
+        self._webhook = DiscordWebhookNotifier(config.webhook)
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._pause_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+        self._controller = PredictivePDController(config.pd)
+        self._state = MacroState.IDLE
+        self._started_at: float = 0.0
+        self._catches: int = 0
+        self._lost: int = 0
+        self._attempts: int = 0
+        self._timeouts: int = 0
+        self._consecutive_timeouts: int = 0
+        self._streak: int = 0
+        self._fps: float = 0.0
+        self._last_event: str = "Ready"
+        self._detected_rod: str = ""
+        self._reel_durations: deque[float] = deque(maxlen=24)
+
+        self._last_afk_at: float = 0.0
+        self._last_totem_at: float = 0.0
+        self._totem_last_fired: dict[str, float] = {}
+        self._last_sovereign_at: float = 0.0
+        self._last_aquarium_catch: int = 0
+        self._last_sell_catch: int = 0
+        self._last_appraise_catch: int = 0
+
+        self._window_rect: Optional[Rect] = None
+        self._reel_rect: Optional[Rect] = None
+        self._shake_rect: Optional[Rect] = None
+        self._last_detection: Optional[BarDetection] = None
+        self._last_decision: Optional[ControlDecision] = None
+        self._ui_nav_active: bool = False
+
+    def update_config(self, config: MacroConfig) -> None:
+        with self._lock:
+            self._config = config
+            self._controller.params = config.pd
+            self._webhook.params = config.webhook
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def is_paused(self) -> bool:
+        return self._pause_event.is_set()
+
+    def start(self) -> None:
+        with self._lock:
+            if self.is_running():
+                return
+            self._stop_event.clear()
+            self._pause_event.clear()
+            now = time.monotonic()
+            self._started_at = now
+            self._last_afk_at = now
+            self._last_totem_at = now
+            self._totem_last_fired.clear()
+            self._last_sovereign_at = now
+            self._last_aquarium_catch = 0
+            self._last_sell_catch = 0
+            self._last_appraise_catch = 0
+            self._catches = 0
+            self._lost = 0
+            self._attempts = 0
+            self._timeouts = 0
+            self._consecutive_timeouts = 0
+            self._streak = 0
+            self._reel_durations.clear()
+            self._controller.reset()
+            self._set_state(MacroState.SETUP, "Macro started")
+            self._thread = threading.Thread(
+                target=self._run_loop, name="tidecastEngine", daemon=True
+            )
+            self._thread.start()
+
+        if self._config.webhook.notify_on_start_stop:
+            self._webhook.send_embed_async(
+                title="Session Started",
+                description=f"Profile: **{self._config.active_profile}**",
+                color=0xA78BFA,
+            )
+
+    def stop(self) -> None:
+        was_running = self.is_running()
+        self._stop_event.set()
+        self._pause_event.clear()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._safe_release_all()
+        with self._lock:
+            snap_catches = self._catches
+            snap_uptime = (time.monotonic() - self._started_at) if self._started_at > 0 else 0.0
+            self._set_state(MacroState.IDLE, "Macro stopped")
+
+        if was_running and self._config.webhook.notify_on_start_stop:
+            self._webhook.send_embed_async(
+                title="Session Stopped",
+                description=f"Completed **{snap_catches}** catches in `{int(snap_uptime // 60)}m {int(snap_uptime % 60)}s`.",
+                color=0x64748B,
+            )
+
+    def toggle_start(self) -> bool:
+        if self.is_running():
+            self.stop()
+            return False
+        self.start()
+        return True
+
+    def toggle_pause(self) -> bool:
+        if not self.is_running():
+            return False
+        if self._pause_event.is_set():
+            self._pause_event.clear()
+            self._log("Macro resumed")
+            return False
+        self._pause_event.set()
+        self._safe_release_all()
+        with self._lock:
+            self._set_state(MacroState.PAUSED, "Macro paused")
+        return True
+
+    def reset_stats(self) -> None:
+        """Reset live session catch counters and timer without stopping the app."""
+        with self._lock:
+            now = time.monotonic()
+            self._started_at = now if self.is_running() else 0.0
+            self._catches = 0
+            self._lost = 0
+            self._attempts = 0
+            self._timeouts = 0
+            self._consecutive_timeouts = 0
+            self._streak = 0
+            self._last_aquarium_catch = 0
+            self._last_sell_catch = 0
+            self._last_appraise_catch = 0
+            self._reel_durations.clear()
+        self._log("Session stats reset")
+
+    def snapshot(self) -> TelemetrySnapshot:
+        with self._lock:
+            running = self.is_running()
+            uptime = (time.monotonic() - self._started_at) if running and self._started_at > 0 else 0.0
+            cph = (self._catches / (uptime / 3600.0)) if uptime >= 5.0 else 0.0
+            finished = self._catches + self._lost
+            rate = (self._catches / finished * 100.0) if finished > 0 else 0.0
+            avg_reel = (
+                sum(self._reel_durations) / len(self._reel_durations)
+                if self._reel_durations
+                else 0.0
+            )
+            return TelemetrySnapshot(
+                state=self._state,
+                running=running,
+                paused=self._pause_event.is_set(),
+                mouse_down=self._input.mouse_is_down,
+                window_rect=self._window_rect,
+                reel_rect=self._reel_rect,
+                shake_rect=self._shake_rect,
+                detection=self._last_detection,
+                decision=self._last_decision,
+                fps=self._fps,
+                catches=self._catches,
+                lost=self._lost,
+                attempts=self._attempts,
+                timeouts=self._timeouts,
+                streak=self._streak,
+                catches_per_hour=cph,
+                success_rate=rate,
+                avg_reel_s=avg_reel,
+                uptime_s=uptime,
+                recent_reel_times=tuple(self._reel_durations),
+                last_event=self._last_event,
+                detected_rod=self._detected_rod,
+            )
+
+    def _log(self, msg: str) -> None:
+        with self._lock:
+            self._last_event = msg
+        if self._on_log is not None:
+            try:
+                self._on_log(msg)
+            except Exception:
+                pass
+
+    def _set_state(self, state: MacroState, reason: Optional[str] = None) -> None:
+        self._state = state
+        if reason:
+            self._log(reason)
+
+    def _safe_release_all(self) -> None:
+        try:
+            self._input.release_all()
+        except Exception:
+            pass
+        if self._ui_nav_active:
+            try:
+                self._input.tap_key(self._config.shake.ui_nav_key)
+            except Exception:
+                pass
+            self._ui_nav_active = False
+
+    def _sleep_interruptible(self, seconds: float) -> bool:
+        end = time.monotonic() + max(0.0, seconds)
+        while time.monotonic() < end:
+            if self._stop_event.is_set() or self._pause_event.is_set():
+                return False
+            if self._check_corner_failsafe():
+                return False
+            time.sleep(min(0.015, max(0.0, end - time.monotonic())))
+        return not (self._stop_event.is_set() or self._pause_event.is_set())
+
+    def _check_corner_failsafe(self) -> bool:
+        """Instantly stop the macro if the user slams the cursor to the top-left corner (<=4, <=4)."""
+        if not self._config.utilities.corner_failsafe_enabled:
+            return False
+        try:
+            cx, cy = self._input.get_cursor_pos()
+            if cx <= 4 and cy <= 4:
+                self._stop_event.set()
+                self._safe_release_all()
+                self._log("Corner panic failsafe triggered (top-left) — stopped immediately.")
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _resolve_window_and_rois(self) -> Optional[Rect]:
+        cfg = self._config
+        win_rect = self._input.get_window_rect(cfg.window_title)
+        if win_rect is None:
+            win_rect = self._capturer.get_primary_screen_rect()
+        with self._lock:
+            self._window_rect = win_rect
+            self._reel_rect = cfg.reel_roi.to_rect(win_rect)
+            self._shake_rect = cfg.shake_roi.to_rect(win_rect)
+        return win_rect
+
+    def _check_focus_and_pause(self) -> bool:
+        if self._stop_event.is_set() or self._check_corner_failsafe():
+            return False
+
+        if self._pause_event.is_set():
+            self._safe_release_all()
+            with self._lock:
+                self._state = MacroState.PAUSED
+            time.sleep(0.05)
+            return False
+
+        cfg = self._config
+        if cfg.require_window_focus and not self._input.is_window_focused(cfg.window_title):
+            if self._state != MacroState.WAITING_FOCUS:
+                self._safe_release_all()
+                with self._lock:
+                    self._set_state(
+                        MacroState.WAITING_FOCUS,
+                        f"Waiting for '{cfg.window_title}' window focus...",
+                    )
+            time.sleep(0.1)
+            return False
+
+        return True
+
+    def _run_startup_setup(self) -> bool:
+        """Optionally equip the fishing rod and align camera zoom once at session start."""
+        util = self._config.utilities
+        if not util.auto_equip_rod and not util.auto_camera_setup:
+            return True
+
+        with self._lock:
+            self._set_state(MacroState.SETUP, "Running startup setup (rod / camera)")
+
+        if util.auto_equip_rod and util.rod_slot_key.strip():
+            self._input.tap_key(util.rod_slot_key.strip())
+            if not self._sleep_interruptible(0.18):
+                return False
+
+        if util.auto_camera_setup and util.camera_zoom_steps > 0:
+            self._input.scroll_wheel(util.camera_zoom_steps)
+            if not self._sleep_interruptible(0.15):
+                return False
+
+        return True
+
+    @staticmethod
+    def _parse_totem_schedule(schedule_str: str, fallback_slot: str, fallback_min: int) -> list[tuple[str, int]]:
+        """Parse multi-totem schedule like '2:15, 3:20' or '2:15; 3:20' into [(slot, minutes), ...]."""
+        entries: list[tuple[str, int]] = []
+        normalized = (schedule_str or "").replace(";", ",")
+        for token in normalized.split(","):
+            part = token.strip()
+            if not part:
+                continue
+            if ":" in part:
+                slot, mins_s = part.split(":", 1)
+                slot = slot.strip()
+                try:
+                    mins = max(1, int(mins_s.strip()))
+                except ValueError:
+                    mins = max(1, fallback_min)
+                if slot:
+                    entries.append((slot, mins))
+            else:
+                entries.append((part, max(1, fallback_min)))
+        if not entries and fallback_slot.strip():
+            entries.append((fallback_slot.strip(), max(1, fallback_min)))
+        return entries
+
+    def _safe_tap_key(self, key_name: str) -> None:
+        cleaned = (key_name or "").strip()
+        if not cleaned:
+            return
+        try:
+            self._input.tap_key(cleaned)
+        except Exception as exc:
+            self._log(f"Skipped unsupported key '{cleaned}': {exc}")
+
+    def _rel_click(self, win_rect: Rect, rx: float, ry: float) -> None:
+        abs_x = int(round(win_rect.left + max(0.0, min(1.0, rx)) * win_rect.width))
+        abs_y = int(round(win_rect.top + max(0.0, min(1.0, ry)) * win_rect.height))
+        self._input.click_at(abs_x, abs_y)
+
+    def _move_neutral(self, win_rect: Rect) -> None:
+        nx = win_rect.left + int(round(win_rect.width * 0.50))
+        ny = win_rect.top + int(round(win_rect.height * 0.38))
+        self._input.move_to(nx, ny)
+
+    def _re_equip_rod(self) -> bool:
+        slot = self._config.utilities.rod_slot_key.strip()
+        if slot:
+            self._safe_tap_key(slot)
+            return self._sleep_interruptible(0.2)
+        return True
+
+    def _maybe_run_scheduled_utilities(self, win_rect: Optional[Rect] = None) -> bool:
+        """
+        Run scheduled side automations between casts:
+          - Anti-AFK pulse
+          - Multi-Totem independent cooldowns
+          - Sovereign Recharge timer
+          - Auto Aquarium (every N catches)
+          - Automatic Sell (every N catches)
+          - Auto Appraise (every N catches)
+        """
+        util = self._config.utilities
+        now = time.monotonic()
+        wrect = win_rect or self._window_rect or Rect(0, 0, 1920, 1080)
+
+        # 1. Anti-AFK micro-nudge
+        if util.anti_afk_enabled and util.anti_afk_interval_min > 0:
+            if (now - self._last_afk_at) >= util.anti_afk_interval_min * 60.0:
+                self._last_afk_at = now
+                self._input.nudge_mouse(2, 0)
+                self._log("Anti-AFK guard pulse sent")
+
+        # 2. Multi-Totem Scheduler (supports all equipped totems with independent cooldowns)
+        if util.auto_totem_enabled:
+            schedule = self._parse_totem_schedule(
+                util.totem_schedule, util.totem_slot_key, util.totem_interval_min
+            )
+            used_any = False
+            for slot, interval_min in schedule:
+                last_t = self._totem_last_fired.get(slot, self._last_totem_at)
+                if (now - last_t) >= interval_min * 60.0:
+                    self._totem_last_fired[slot] = now
+                    used_any = True
+                    with self._lock:
+                        self._set_state(MacroState.TOTEM, f"Auto-Totem: activating slot {slot}")
+                    self._safe_tap_key(slot)
+                    if not self._sleep_interruptible(0.22):
+                        return False
+                    self._input.mouse_down()
+                    time.sleep(0.06)
+                    self._input.mouse_up()
+                    if not self._sleep_interruptible(0.32):
+                        return False
+            if used_any:
+                if not self._re_equip_rod():
+                    return False
+
+        # 3. Sovereign Recharge
+        if util.sovereign_enabled and util.sovereign_interval_min > 0 and util.sovereign_slot_key.strip():
+            if (now - self._last_sovereign_at) >= util.sovereign_interval_min * 60.0:
+                self._last_sovereign_at = now
+                with self._lock:
+                    self._set_state(MacroState.TOTEM, f"Sovereign Recharge: slot {util.sovereign_slot_key}")
+                self._safe_tap_key(util.sovereign_slot_key)
+                if not self._sleep_interruptible(0.22):
+                    return False
+                self._input.mouse_down()
+                hold_ok = self._sleep_interruptible(max(0.1, util.sovereign_hold_ms / 1000.0))
+                self._input.mouse_up()
+                if not hold_ok or not self._sleep_interruptible(0.25):
+                    return False
+                if not self._re_equip_rod():
+                    return False
+
+        # 4. Auto Aquarium (every N catches)
+        if (
+            util.auto_aquarium_enabled
+            and util.aquarium_every_n_catches > 0
+            and self._catches > 0
+            and (self._catches - self._last_aquarium_catch) >= util.aquarium_every_n_catches
+        ):
+            self._last_aquarium_catch = self._catches
+            with self._lock:
+                self._set_state(MacroState.TOTEM, f"Auto Aquarium (catch #{self._catches})")
+            if util.aquarium_open_key.strip():
+                self._safe_tap_key(util.aquarium_open_key)
+                if not self._sleep_interruptible(0.35):
+                    return False
+            self._rel_click(wrect, util.aquarium_click_x, util.aquarium_click_y)
+            if not self._sleep_interruptible(0.35):
+                return False
+            if util.aquarium_open_key.strip():
+                self._safe_tap_key("esc")
+                if not self._sleep_interruptible(0.2):
+                    return False
+            self._move_neutral(wrect)
+
+        # 5. Automatic Sell (Sell Anywhere every N catches)
+        if (
+            util.auto_sell_enabled
+            and util.auto_sell_every_n_catches > 0
+            and self._catches > 0
+            and (self._catches - self._last_sell_catch) >= util.auto_sell_every_n_catches
+        ):
+            self._last_sell_catch = self._catches
+            with self._lock:
+                self._set_state(MacroState.TOTEM, f"Automatic Sell (catch #{self._catches})")
+            if util.sell_open_key.strip():
+                self._safe_tap_key(util.sell_open_key)
+                if not self._sleep_interruptible(0.4):
+                    return False
+            self._rel_click(wrect, util.sell_click_x, util.sell_click_y)
+            if not self._sleep_interruptible(0.35):
+                return False
+            self._safe_tap_key("esc")
+            if not self._sleep_interruptible(0.2):
+                return False
+            self._move_neutral(wrect)
+
+        # 6. Auto Appraise (every N catches)
+        if (
+            util.auto_appraise_enabled
+            and util.appraise_every_n_catches > 0
+            and self._catches > 0
+            and (self._catches - self._last_appraise_catch) >= util.appraise_every_n_catches
+        ):
+            self._last_appraise_catch = self._catches
+            with self._lock:
+                self._set_state(MacroState.TOTEM, f"Auto Appraise (catch #{self._catches})")
+            if util.appraise_interact_key.strip():
+                self._safe_tap_key(util.appraise_interact_key)
+                if not self._sleep_interruptible(0.35):
+                    return False
+            self._rel_click(wrect, util.appraise_click_x, util.appraise_click_y)
+            if not self._sleep_interruptible(0.35):
+                return False
+            self._move_neutral(wrect)
+
+        return True
+
+    def _handle_timeout_recovery(self) -> None:
+        self._consecutive_timeouts += 1
+        util = self._config.utilities
+        if util.recovery_after_timeouts > 0 and self._consecutive_timeouts >= util.recovery_after_timeouts:
+            self._log(
+                f"{self._consecutive_timeouts} consecutive timeouts — re-equipping rod slot {util.rod_slot_key}"
+            )
+            if util.rod_slot_key.strip():
+                self._input.tap_key(util.rod_slot_key.strip())
+                time.sleep(0.15)
+            if self._config.webhook.notify_on_timeout_alert:
+                self._webhook.send_embed_async(
+                    title="Timeout Recovery Triggered",
+                    description=(
+                        f"Hit **{self._consecutive_timeouts}** consecutive timeouts. "
+                        f"Re-equipped slot `{util.rod_slot_key}` and continuing."
+                    ),
+                    color=0xF59E0B,
+                    fields=[
+                        ("Total Catches", str(self._catches), True),
+                        ("Total Timeouts", str(self._timeouts), True),
+                    ],
+                )
+            self._consecutive_timeouts = 0
+
+    def _run_loop(self) -> None:
+        setup_done = False
+        try:
+            # Automatically focus Roblox once when Start is clicked (zero manual Alt-Tab)
+            cfg = self._config
+            if cfg.require_window_focus and not self._input.is_window_focused(cfg.window_title):
+                if self._input.focus_window(cfg.window_title):
+                    self._log(f"Auto-focused '{cfg.window_title}' window")
+                    self._sleep_interruptible(0.22)
+
+            while not self._stop_event.is_set():
+                if not self._check_focus_and_pause():
+                    continue
+
+                win_rect = self._resolve_window_and_rois()
+                if win_rect is None:
+                    time.sleep(0.1)
+                    continue
+
+                if not setup_done:
+                    if not self._run_startup_setup():
+                        continue
+                    setup_done = True
+
+                if not self._maybe_run_scheduled_utilities(win_rect):
+                    continue
+
+                # 1 & 2. CASTING + SHAKING vs passive Reel-only watch
+                if self._config.session_mode == "Reel only":
+                    got_bite = self._stage_wait_for_bar(win_rect)
+                    if not got_bite:
+                        continue
+                else:
+                    if not self._stage_cast(win_rect):
+                        continue
+                    got_bite = self._stage_shake(win_rect)
+                    if not got_bite:
+                        continue
+
+                # 3. REELING
+                reel_started = time.monotonic()
+                caught = self._stage_reel(win_rect)
+                reel_elapsed = max(0.1, time.monotonic() - reel_started)
+
+                # 4. COOLDOWN & STATS
+                if self._stop_event.is_set():
+                    break
+                milestone_hit = False
+                with self._lock:
+                    if caught:
+                        self._catches += 1
+                        self._streak += 1
+                        self._consecutive_timeouts = 0
+                        self._reel_durations.append(reel_elapsed)
+                        every_n = self._config.webhook.notify_every_n_catches
+                        if every_n > 0 and self._catches % every_n == 0:
+                            milestone_hit = True
+                    else:
+                        self._streak = 0
+                    self._set_state(
+                        MacroState.COOLDOWN,
+                        f"Caught #{self._catches} in {reel_elapsed:.1f}s"
+                        if caught
+                        else "Cycle reset",
+                    )
+                    self._last_detection = None
+                    self._last_decision = None
+
+                if milestone_hit:
+                    snap = self.snapshot()
+                    self._webhook.send_embed_async(
+                        title=f"Catch Milestone — {snap.catches} Catches!",
+                        description=f"Active Profile: **{self._config.active_profile}**",
+                        color=0xA78BFA,
+                        fields=[
+                            ("Catches / Hr", f"{snap.catches_per_hour:.1f}", True),
+                            ("Success Rate", f"{snap.success_rate:.0f}%", True),
+                            ("Avg Reel", f"{snap.avg_reel_s:.1f}s", True),
+                        ],
+                    )
+
+                self._sleep_interruptible(self._config.timing.cooldown_ms / 1000.0)
+        except Exception as exc:
+            self._log(f"Engine error: {exc}")
+        finally:
+            self._safe_release_all()
+            self._capturer.close()
+            with self._lock:
+                self._state = MacroState.IDLE
+
+    def _stage_wait_for_bar(self, win_rect: Rect) -> bool:
+        """Passive watcher for 'Reel only' mode: waits for manual cast/shake until minigame bar appears."""
+        cfg = self._config
+        reel_rect = cfg.reel_roi.to_rect(win_rect)
+        with self._lock:
+            self._set_state(MacroState.SHAKING, "Reel-only mode: waiting for minigame bar")
+
+        confirm_count = 0
+        need_confirm = max(1, cfg.timing.bar_appear_confirm_frames)
+
+        while not self._stop_event.is_set():
+            if not self._check_focus_and_pause():
+                return False
+            if self._config.session_mode != "Reel only":
+                return False
+
+            frame = self._capturer.grab(reel_rect)
+            det = detect_minigame_bar(frame, cfg.colors)
+            with self._lock:
+                self._last_detection = det
+
+            if det.active:
+                confirm_count += 1
+                if confirm_count >= need_confirm:
+                    with self._lock:
+                        self._attempts += 1
+                    self._log("Minigame bar detected (manual cast) — engaging PD tracker")
+                    return True
+            else:
+                confirm_count = 0
+            time.sleep(0.015)
+
+        return False
+
+    def _stage_cast(self, win_rect: Rect) -> bool:
+        cfg = self._config
+        with self._lock:
+            self._attempts += 1
+            self._set_state(MacroState.CASTING, f"Casting (#{self._attempts})")
+
+        jitter = (
+            random.randint(-cfg.cast.jitter_ms, cfg.cast.jitter_ms)
+            if cfg.cast.jitter_ms > 0
+            else 0
+        )
+        hold_s = max(0.08, (cfg.cast.hold_ms + jitter) / 1000.0)
+        cast_rect = cfg.cast_roi.to_rect(win_rect)
+
+        # Position cursor over neutral upper-center play area (away from topbar/chat/hotbar/taskbar)
+        neutral_x = win_rect.left + int(round(win_rect.width * 0.50))
+        neutral_y = win_rect.top + int(round(win_rect.height * 0.38))
+        self._input.move_to(neutral_x, neutral_y)
+        if not self._sleep_interruptible(0.03):
+            return False
+
+        self._input.mouse_down()
+        start = time.monotonic()
+        try:
+            while time.monotonic() - start < hold_s:
+                if self._stop_event.is_set() or self._pause_event.is_set():
+                    return False
+                if cfg.require_window_focus and not self._input.is_window_focused(cfg.window_title):
+                    return False
+
+                if cfg.cast.use_visual_meter:
+                    frame = self._capturer.grab(cast_rect)
+                    fill = detect_cast_fill(frame, cfg.colors.cast_meter_fill)
+                    if fill is not None and fill >= cfg.cast.meter_release_ratio:
+                        self._log(f"Perfect cast meter hit {fill:.0%}, releasing")
+                        break
+                time.sleep(0.01)
+        finally:
+            self._input.mouse_up()
+
+        return self._sleep_interruptible(cfg.cast.post_cast_delay_ms / 1000.0)
+
+    def _stage_shake(self, win_rect: Rect) -> bool:
+        cfg = self._config
+        reel_rect = cfg.reel_roi.to_rect(win_rect)
+        shake_rect = cfg.shake_roi.to_rect(win_rect)
+
+        mode = cfg.shake.mode.strip().lower()
+        nav_only = mode == "navigation"
+        auto_mode = mode == "auto"
+
+        with self._lock:
+            self._set_state(MacroState.SHAKING, f"Shaking ({mode} mode)")
+
+        if nav_only:
+            self._input.tap_key(cfg.shake.ui_nav_key)
+            self._ui_nav_active = True
+            time.sleep(0.05)
+
+        start = time.monotonic()
+        last_click_at = 0.0
+        last_nav_at = 0.0
+        last_visual_hit = start
+        shakes_clicked = 0
+        confirm_count = 0
+        need_confirm = max(1, cfg.timing.bar_appear_confirm_frames)
+
+        # Fast first-cast check: if user forgot to equip their rod before pressing F3,
+        # no Shake button will ever appear — recover automatically after 4.5s instead of 14s.
+        first_cast_fast_check = (self._attempts == 1 and self._catches == 0 and not cfg.utilities.auto_equip_rod)
+
+        try:
+            while time.monotonic() - start < cfg.shake.timeout_s:
+                if not self._check_focus_and_pause():
+                    return False
+
+                reel_frame = self._capturer.grab(reel_rect)
+                det = detect_minigame_bar(reel_frame, cfg.colors)
+                with self._lock:
+                    self._last_detection = det
+
+                if det.active:
+                    confirm_count += 1
+                    if confirm_count >= need_confirm:
+                        self._log("Bite detected — entering adaptive PD reel tracker")
+                        return True
+                    time.sleep(0.01)
+                    continue
+                else:
+                    confirm_count = 0
+
+                now = time.monotonic()
+                if nav_only:
+                    if now - last_nav_at >= cfg.shake.nav_delay_ms / 1000.0:
+                        self._input.tap_key("down")
+                        time.sleep(0.025)
+                        self._input.tap_key("enter")
+                        last_nav_at = now
+                else:
+                    # Both "click" and "auto" modes scan visually and click the Shake button directly
+                    if now - last_click_at >= cfg.shake.click_delay_ms / 1000.0:
+                        shake_frame = self._capturer.grab(shake_rect)
+                        shake_det = detect_shake_button(
+                            shake_frame,
+                            cfg.colors.shake_button,
+                            min_blob_pixels=cfg.shake.min_blob_pixels,
+                        )
+                        if shake_det.found:
+                            abs_x = shake_rect.left + shake_det.rel_x
+                            abs_y = shake_rect.top + shake_det.rel_y
+                            self._input.click_at(abs_x, abs_y)
+                            last_click_at = now
+                            last_visual_hit = now
+                            shakes_clicked += 1
+                            if self._ui_nav_active:
+                                self._input.tap_key(cfg.shake.ui_nav_key)
+                                self._ui_nav_active = False
+
+                    # In "auto" mode, if no visual Shake button appeared for 1.2s, also run UI Navigation backup
+                    if auto_mode and (now - last_visual_hit) >= 1.2:
+                        if not self._ui_nav_active:
+                            self._input.tap_key(cfg.shake.ui_nav_key)
+                            self._ui_nav_active = True
+                            time.sleep(0.04)
+                        if now - last_nav_at >= cfg.shake.nav_delay_ms / 1000.0:
+                            self._input.tap_key("down")
+                            time.sleep(0.025)
+                            self._input.tap_key("enter")
+                            last_nav_at = now
+
+                # Fast unequipped-rod recovery on first cast if nothing appeared at all
+                if (
+                    first_cast_fast_check
+                    and shakes_clicked == 0
+                    and (now - start) >= min(cfg.shake.timeout_s, 4.5)
+                    and cfg.shake.timeout_s >= 5.0
+                ):
+                    slot = cfg.utilities.rod_slot_key.strip() or "1"
+                    self._log(f"No shake detected on first cast — auto-equipping rod slot {slot} and recasting")
+                    if self._ui_nav_active:
+                        self._input.tap_key(cfg.shake.ui_nav_key)
+                        self._ui_nav_active = False
+                    self._input.tap_key(slot)
+                    self._sleep_interruptible(0.25)
+                    return False
+
+                time.sleep(0.015)
+
+            with self._lock:
+                self._timeouts += 1
+                self._lost += 1
+                self._streak = 0
+            self._log("Shake timeout — recasting")
+            self._handle_timeout_recovery()
+            return False
+        finally:
+            if self._ui_nav_active:
+                self._input.tap_key(cfg.shake.ui_nav_key)
+                self._ui_nav_active = False
+
+    def _stage_reel(self, win_rect: Rect) -> bool:
+        cfg = self._config
+        reel_rect = cfg.reel_roi.to_rect(win_rect)
+        self._controller.reset()
+
+        with self._lock:
+            self._set_state(MacroState.REELING, "Reeling minigame active")
+
+        target_dt = 1.0 / max(20, cfg.timing.reel_fps)
+        start = time.monotonic()
+        prev_time = start
+        last_seen_bar = start
+        locked_band: Optional[Tuple[int, int]] = None
+        prev_fish_x: Optional[float] = None
+        frames = 0
+        fps_window_start = start
+
+        try:
+            while time.monotonic() - start < cfg.timing.reel_timeout_s:
+                if not self._check_focus_and_pause():
+                    return False
+
+                loop_start = time.monotonic()
+                dt = loop_start - prev_time
+                prev_time = loop_start
+
+                frame = self._capturer.grab(reel_rect)
+                det = detect_minigame_bar(
+                    frame,
+                    cfg.colors,
+                    locked_band=locked_band,
+                    prev_fish_x=prev_fish_x,
+                )
+
+                if det.active:
+                    last_seen_bar = loop_start
+                    if det.band_rows is not None:
+                        locked_band = det.band_rows
+                    if det.fish_x is not None:
+                        prev_fish_x = det.fish_x
+                    if det.track_left is not None and det.track_width > 20.0:
+                        adj_fish = (det.fish_x - det.track_left) if det.fish_x is not None else None
+                        adj_bar = (det.bar_center - det.track_left) if det.bar_center is not None else None
+                        eff_track_w = det.track_width
+                    else:
+                        adj_fish = det.fish_x
+                        adj_bar = det.bar_center
+                        eff_track_w = float(reel_rect.width)
+
+                    decision = self._controller.update(
+                        fish_x=adj_fish,
+                        bar_x=adj_bar,
+                        roi_width=eff_track_w,
+                        dt=dt,
+                        bar_width=det.bar_width,
+                    )
+                    self._input.set_mouse_left(decision.hold_left_mouse)
+                    logged_rod = False
+                    with self._lock:
+                        self._last_detection = det
+                        self._last_decision = decision
+                        if decision.detected_rod_label and decision.detected_rod_label != self._detected_rod:
+                            self._detected_rod = decision.detected_rod_label
+                            logged_rod = True
+                    if logged_rod:
+                        self._log(f"Detected rod physics: {decision.detected_rod_label}")
+                else:
+                    with self._lock:
+                        self._last_detection = det
+                    lost_ms = (loop_start - last_seen_bar) * 1000.0
+                    if lost_ms >= cfg.timing.bar_lost_timeout_ms:
+                        self._log("Minigame completed")
+                        return True
+
+                frames += 1
+                elapsed_fps = loop_start - fps_window_start
+                if elapsed_fps >= 0.4:
+                    with self._lock:
+                        self._fps = frames / elapsed_fps
+                    frames = 0
+                    fps_window_start = loop_start
+
+                spent = time.monotonic() - loop_start
+                sleep_s = target_dt - spent
+                if sleep_s > 0.0005:
+                    time.sleep(sleep_s)
+
+            with self._lock:
+                self._timeouts += 1
+                self._lost += 1
+            self._log("Reel timeout reached")
+            self._handle_timeout_recovery()
+            return False
+        finally:
+            self._input.mouse_up()
