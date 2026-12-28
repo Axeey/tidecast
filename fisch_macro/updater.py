@@ -216,6 +216,30 @@ def _extract_manifest(data: dict, base_source: str) -> UpdateInfo:
     )
 
 
+def _fetch_github_release_web_fallback(repo: str, timeout: float = 8.0) -> UpdateInfo:
+    """
+    Fallback when api.github.com hits the 60/hr unauthenticated IP rate limit (HTTP 403/429).
+    Follows https://github.com/{repo}/releases/latest -> .../releases/tag/{tag} and builds
+    the direct HTTPS source archive URL (zero API rate limits).
+    """
+    latest_url = f"https://github.com/{repo}/releases/latest"
+    req = urllib.request.Request(latest_url, headers={"User-Agent": USER_AGENT}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+    m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+    if not m:
+        raise ValueError("No published GitHub releases found yet.")
+    tag = urllib.parse.unquote(m.group(1)).strip()
+    dl_url = f"https://github.com/{repo}/archive/refs/tags/{urllib.parse.quote(tag)}.zip"
+    return UpdateInfo(
+        version=tag.lstrip("vV"),
+        download_url=dl_url,
+        sha256="",
+        notes="Latest GitHub Release",
+        source_kind="github",
+    )
+
+
 def check_for_updates(
     source: str,
     current_version: str = __version__,
@@ -228,8 +252,16 @@ def check_for_updates(
             data = json.loads(Path(target).read_text(encoding="utf-8"))
             info = _extract_manifest(data, target)
         elif kind == "github":
-            data = _fetch_json(target, timeout=timeout)
-            info = _extract_github_release(data)
+            repo_match = re.search(r"/repos/([^/]+/[^/]+)/releases/latest$", target)
+            repo_slug = repo_match.group(1) if repo_match else ""
+            try:
+                data = _fetch_json(target, timeout=timeout)
+                info = _extract_github_release(data)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (403, 429) and repo_slug:
+                    info = _fetch_github_release_web_fallback(repo_slug, timeout=timeout)
+                else:
+                    raise
         else:
             data = _fetch_json(target, timeout=timeout)
             info = _extract_manifest(data, target)
