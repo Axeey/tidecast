@@ -1,3 +1,3 @@
 """tidecast. — external screen-vision & PD-controlled fishing automation for Roblox Fisch."""
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"

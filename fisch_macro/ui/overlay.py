@@ -8,6 +8,7 @@ import tkinter as tk
 from typing import Optional
 from PIL import ImageTk
 
+from .. import __version__
 from ..config import MacroConfig, Rect
 from ..engine import MacroState, TelemetrySnapshot
 from .icons import render_brand_mark
@@ -94,6 +95,7 @@ def draw_hud_card(
     if logo_photo is not None:
         c.create_image(14, 14, anchor="nw", image=logo_photo)
     c.create_text(38, 23, anchor="w", text="tidecast.", fill=TEXT, font=("Segoe UI", 11, "bold"))
+    c.create_text(114, 24, anchor="w", text=f"v{__version__}", fill=DIM, font=("Consolas", 8, "bold"))
     det = snap.detection
     if det and det.active:
         conn_txt, conn_col, badge_fill, badge_bd = "● LOCKED", "#4ADE80", "#11241B", "#23523B"

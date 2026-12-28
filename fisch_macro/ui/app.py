@@ -184,7 +184,7 @@ class MacroApp:
         main_col.grid_columnconfigure(0, weight=1)
         main_col.grid_rowconfigure(2, weight=1)
 
-        # Subtle top utility strip with compact shortcut badges
+        # Subtle top utility strip with version pill + compact shortcut badges
         util_strip = tk.Frame(main_col, bg=BG_MAIN, height=28)
         util_strip.grid(row=0, column=0, sticky="ew", padx=24, pady=(10, 0))
         hk_top = self.config.hotkeys
@@ -198,6 +198,20 @@ class MacroApp:
             chip_in.pack(padx=7, pady=2)
             tk.Label(chip_in, text=lbl_txt, bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 8)).pack(side="left", padx=(0, 5))
             tk.Label(chip_in, text=key_txt, bg=BG_CARD, fg=TEXT_SUB, font=("Consolas", 8, "bold")).pack(side="left")
+
+        ver_chip = self._card(util_strip, bg=ACCENT_TINT, border=ACCENT_BORDER, radius=6)
+        ver_chip.pack(side="right", padx=(0, 2))
+        ver_lbl = tk.Label(
+            ver_chip,
+            text=f"v{__version__}",
+            bg=ACCENT_TINT,
+            fg=ACCENT,
+            font=("Consolas", 8, "bold"),
+            cursor="hand2",
+        )
+        ver_lbl.pack(padx=8, pady=2)
+        for w in (ver_chip, ver_lbl):
+            w.bind("<Button-1>", lambda _e: self.select_page("preferences"))
 
         # Collapsible Update Notification Banner (only shown when a newer release is found)
         self._update_banner = self._card(main_col, bg=ACCENT_TINT, border=ACCENT_BORDER, radius=8)
@@ -301,8 +315,8 @@ class MacroApp:
             status_row,
             text=f"v{__version__}",
             bg="#101117",
-            fg=TEXT_DIM,
-            font=("Consolas", 8),
+            fg=TEXT_SUB,
+            font=("Consolas", 8, "bold"),
         ).pack(side="right")
 
     def _add_nav_row(self, parent: tk.Frame, key: str, label: str, icon_name: str) -> None:
@@ -383,7 +397,18 @@ class MacroApp:
 
         left_hdr = tk.Frame(hdr, bg=BG_MAIN)
         left_hdr.pack(side="left", fill="x", expand=True)
-        tk.Label(left_hdr, text="Session", bg=BG_MAIN, fg=TEXT, font=("Segoe UI", 21, "bold")).pack(anchor="w")
+        title_row = tk.Frame(left_hdr, bg=BG_MAIN)
+        title_row.pack(anchor="w")
+        tk.Label(title_row, text="Session", bg=BG_MAIN, fg=TEXT, font=("Segoe UI", 21, "bold")).pack(side="left")
+        sess_ver = self._card(title_row, bg=BG_CARD, border=BORDER, radius=6)
+        sess_ver.pack(side="left", padx=(10, 0), pady=(6, 0))
+        tk.Label(
+            sess_ver,
+            text=f"v{__version__}",
+            bg=BG_CARD,
+            fg=TEXT_SUB,
+            font=("Consolas", 8, "bold"),
+        ).pack(padx=7, pady=1)
 
         sub_row = tk.Frame(left_hdr, bg=BG_MAIN)
         sub_row.pack(anchor="w", pady=(3, 0))
