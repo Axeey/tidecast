@@ -173,7 +173,7 @@ def _extract_github_release(data: dict) -> UpdateInfo:
     if not dl_url or not _is_safe_url(dl_url):
         raise ValueError("No valid HTTPS .zip asset found in latest GitHub release.")
 
-    if not sha and body:
+    if chosen is not None and not sha and body:
         m = _SHA256_RE.search(body)
         if m:
             sha = m.group(1).lower()
