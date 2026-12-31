@@ -34,7 +34,7 @@ from ..updater import (
     download_and_apply,
     relaunch_app,
 )
-from ..vision import detect_minigame_bar
+from ..vision import detect_minigame_bar, detect_shake_button
 from ..webhook import DiscordWebhookNotifier
 from .calibrator import ColorEyedropperOverlay, PointPickerOverlay, ROISelectorOverlay
 from .icons import render_brand_mark, render_line_icon
@@ -124,6 +124,9 @@ class MacroApp:
         # Dynamic widgets / state holders
         self._extra_status_vars: dict[str, tk.StringVar] = {}
         self._extra_status_lbls: dict[str, tk.Misc] = {}
+        self._extra_status_pills: dict[str, tk.Misc] = {}
+        self._extra_cards: dict[str, tk.Misc] = {}
+        self._extra_bool_vars: dict[str, tk.BooleanVar] = {}
         self._extra_detail_frames: dict[str, tk.Misc] = {}
         self._point_vars: dict[str, tk.StringVar] = {}
         self._overlay_on_btns: dict[bool, tk.Misc] = {}
@@ -137,6 +140,7 @@ class MacroApp:
         self._delay_var = tk.StringVar(value="2.5")
 
         self._build_layout()
+        self._bind_mousewheel_scroll()
         self.select_page("session")
 
         if self.config.overlay.enabled:
@@ -144,6 +148,29 @@ class MacroApp:
 
         self._schedule_ui_refresh()
         self.root.after(2200, self._maybe_auto_check_updates)
+
+    def _bind_mousewheel_scroll(self) -> None:
+        """Enable smooth mouse-wheel scrolling across CTkScrollableFrame pages even over tk.Label children."""
+        def _scroll(delta_units: int, event) -> None:
+            w = getattr(event, "widget", None)
+            if w is getattr(self, "_log_text", None):
+                return
+            page = self._pages.get(self._active_page)
+            canvas = getattr(page, "_parent_canvas", None)
+            if canvas is None:
+                return
+            try:
+                # Only scroll if content actually exceeds visible viewport
+                bbox = canvas.bbox("all")
+                if bbox is not None and (bbox[3] - bbox[1]) <= canvas.winfo_height():
+                    return
+                canvas.yview_scroll(delta_units, "units")
+            except Exception:
+                pass
+
+        self.root.bind_all("<MouseWheel>", lambda e: _scroll(-1 if e.delta > 0 else 1, e), add="+")
+        self.root.bind_all("<Button-4>", lambda e: _scroll(-1, e), add="+")
+        self.root.bind_all("<Button-5>", lambda e: _scroll(1, e), add="+")
 
     def push_log(self, message: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
@@ -393,22 +420,11 @@ class MacroApp:
 
         # --- Top Header Row (Session + Stop [F4] + Start fishing [F3]) ---
         hdr = tk.Frame(page, bg=BG_MAIN)
-        hdr.pack(fill="x", pady=(0, 16))
+        hdr.pack(fill="x", pady=(0, 14))
 
         left_hdr = tk.Frame(hdr, bg=BG_MAIN)
         left_hdr.pack(side="left", fill="x", expand=True)
-        title_row = tk.Frame(left_hdr, bg=BG_MAIN)
-        title_row.pack(anchor="w")
-        tk.Label(title_row, text="Session", bg=BG_MAIN, fg=TEXT, font=("Segoe UI", 21, "bold")).pack(side="left")
-        sess_ver = self._card(title_row, bg=BG_CARD, border=BORDER, radius=6)
-        sess_ver.pack(side="left", padx=(10, 0), pady=(6, 0))
-        tk.Label(
-            sess_ver,
-            text=f"v{__version__}",
-            bg=BG_CARD,
-            fg=TEXT_SUB,
-            font=("Consolas", 8, "bold"),
-        ).pack(padx=7, pady=1)
+        tk.Label(left_hdr, text="Session", bg=BG_MAIN, fg=TEXT, font=("Segoe UI", 21, "bold")).pack(anchor="w")
 
         sub_row = tk.Frame(left_hdr, bg=BG_MAIN)
         sub_row.pack(anchor="w", pady=(3, 0))
@@ -460,7 +476,7 @@ class MacroApp:
 
         # --- Unified 4-Column Stat Strip Card ---
         stat_card = self._card(page)
-        stat_card.pack(fill="x", pady=(0, 16))
+        stat_card.pack(fill="x", pady=(0, 14))
         stat_grid = tk.Frame(stat_card, bg=BG_CARD)
         stat_grid.pack(fill="x", padx=2, pady=2)
 
@@ -469,6 +485,12 @@ class MacroApp:
             "lost": tk.StringVar(value="0"),
             "rate": tk.StringVar(value="—"),
             "time": tk.StringVar(value="00:00:00"),
+        }
+        self._stat_sub_vars = {
+            "caught": tk.StringVar(value="0.0 / hr · streak 0"),
+            "lost": tk.StringVar(value="0 timeouts"),
+            "rate": tk.StringVar(value="avg — reel"),
+            "time": tk.StringVar(value="0 attempts"),
         }
         stat_defs = [
             ("FISH CAUGHT", "caught"),
@@ -480,7 +502,7 @@ class MacroApp:
             col_i = idx * 2
             stat_grid.grid_columnconfigure(col_i, weight=1)
             cell = tk.Frame(stat_grid, bg=BG_CARD)
-            cell.grid(row=0, column=col_i, sticky="nsew", padx=16, pady=14)
+            cell.grid(row=0, column=col_i, sticky="nsew", padx=16, pady=11)
             hdr_cell = tk.Frame(cell, bg=BG_CARD)
             hdr_cell.pack(fill="x")
             tk.Label(hdr_cell, text=lbl, bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 8, "bold")).pack(side="left")
@@ -498,8 +520,11 @@ class MacroApp:
                 )
                 self._reset_stats_btn.pack(side="right")
             tk.Label(
-                cell, textvariable=self._stat_vars[key], bg=BG_CARD, fg=TEXT, font=("Segoe UI", 20, "bold")
-            ).pack(anchor="w", pady=(5, 0))
+                cell, textvariable=self._stat_vars[key], bg=BG_CARD, fg=TEXT, font=("Segoe UI", 19, "bold")
+            ).pack(anchor="w", pady=(3, 0))
+            tk.Label(
+                cell, textvariable=self._stat_sub_vars[key], bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 8)
+            ).pack(anchor="w", pady=(1, 0))
             if idx < len(stat_defs) - 1:
                 tk.Frame(stat_grid, width=1, bg=DIVIDER).grid(row=0, column=col_i + 1, sticky="ns", pady=8)
 
@@ -515,17 +540,17 @@ class MacroApp:
         setup_card.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
         tk.Label(
             setup_card, text="FISHING SETUP", bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 8, "bold")
-        ).pack(anchor="w", padx=18, pady=(14, 8))
+        ).pack(anchor="w", padx=18, pady=(12, 6))
 
         # Row 1: Tracking + Smoothness slider + Tracking preset dropdown
         r1 = tk.Frame(setup_card, bg=BG_CARD)
-        r1.pack(fill="x", padx=18, pady=(6, 12))
+        r1.pack(fill="x", padx=18, pady=(4, 9))
         r1_left = tk.Frame(r1, bg=BG_CARD)
         r1_left.pack(side="left", fill="x", expand=True)
         tk.Label(r1_left, text="Tracking", bg=BG_CARD, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
 
         sm_row = tk.Frame(r1_left, bg=BG_CARD)
-        sm_row.pack(anchor="w", pady=(4, 0))
+        sm_row.pack(anchor="w", pady=(3, 0))
         tk.Label(sm_row, text="Smoothness", bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 9)).pack(
             side="left", padx=(0, 10)
         )
@@ -575,14 +600,14 @@ class MacroApp:
         self._setup_dropdown_row(
             setup_card,
             "Casting",
-            None,
+            "Timed hold or visual power bar",
             ["Timed", "Visual Perfect"],
             self._cast_mode_var,
             self._on_session_quick_change,
         )
         self._hairline(setup_card)
 
-        # Row 3: Shake speed
+        # Row 3: Shake mode
         if self.config.shake.mode == "auto":
             shake_initial = "Auto"
         elif self.config.shake.mode == "click":
@@ -594,10 +619,11 @@ class MacroApp:
                 else ("Fast" if self.config.shake.nav_delay_ms <= 105 else "Normal")
             )
         self._shake_speed_var = tk.StringVar(value=shake_initial)
+        self._shake_sub_var = tk.StringVar(value=self._describe_shake_mode(shake_initial))
         self._setup_dropdown_row(
             setup_card,
             "Shake mode",
-            None,
+            self._shake_sub_var,
             ["Auto", "Ultra", "Fast", "Normal", "Click Vision"],
             self._shake_speed_var,
             self._on_session_quick_change,
@@ -609,7 +635,7 @@ class MacroApp:
         self._setup_dropdown_row(
             setup_card,
             "Rod slot",
-            None,
+            "Hotbar key for auto-equip & recovery",
             [str(i) for i in range(1, 10)],
             self._rod_slot_var,
             self._on_session_quick_change,
@@ -632,7 +658,7 @@ class MacroApp:
         right_card.grid(row=0, column=1, sticky="nsew")
 
         prof_hdr = tk.Frame(right_card, bg=BG_CARD)
-        prof_hdr.pack(fill="x", padx=18, pady=(14, 6))
+        prof_hdr.pack(fill="x", padx=18, pady=(12, 6))
         tk.Label(
             prof_hdr, text="ACTIVE PROFILE", bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 8, "bold")
         ).pack(side="left")
@@ -658,13 +684,13 @@ class MacroApp:
             font=("Segoe UI", 12, "bold"),
             wraplength=210,
             justify="left",
-        ).pack(anchor="w", padx=18, pady=(0, 14))
+        ).pack(anchor="w", padx=18, pady=(0, 12))
 
         self._hairline(right_card)
 
         tk.Label(
             right_card, text="SHORTCUTS", bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 8, "bold")
-        ).pack(anchor="w", padx=18, pady=(14, 8))
+        ).pack(anchor="w", padx=18, pady=(12, 8))
 
         for lbl, keycap in [
             ("Start", hk.toggle_start.upper()),
@@ -692,21 +718,33 @@ class MacroApp:
             font=("Segoe UI", 9),
         ).pack(anchor="w", padx=18, pady=(10, 12))
 
+    @staticmethod
+    def _describe_shake_mode(label: str) -> str:
+        return {
+            "Auto": "Vision click + UI Nav backup",
+            "Click Vision": "Visual Shake button clicking only",
+            "Ultra": "UI Nav keyboard (65ms ultra)",
+            "Fast": "UI Nav keyboard (90ms fast)",
+            "Normal": "UI Nav keyboard (135ms safe)",
+        }.get(label, "Vision click + UI Nav backup")
+
     def _setup_dropdown_row(
         self,
         parent: tk.Misc,
         title: str,
-        subtitle: Optional[str],
+        subtitle: Optional[str | tk.StringVar],
         values: list[str],
         var: tk.StringVar,
         command: Callable[[str], None],
     ) -> None:
         row = tk.Frame(parent, bg=BG_CARD)
-        row.pack(fill="x", padx=18, pady=10)
+        row.pack(fill="x", padx=18, pady=8)
         left = tk.Frame(row, bg=BG_CARD)
         left.pack(side="left", fill="x", expand=True)
         tk.Label(left, text=title, bg=BG_CARD, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        if subtitle:
+        if isinstance(subtitle, tk.StringVar):
+            tk.Label(left, textvariable=subtitle, bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 9)).pack(anchor="w")
+        elif subtitle:
             tk.Label(left, text=subtitle, bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 9)).pack(anchor="w")
         self._dropdown(row, values, var, command=command, width=185).pack(side="right")
 
@@ -716,14 +754,29 @@ class MacroApp:
         page = self._scrollable(self._content_host)
         self._pages["extra"] = page
 
-        tk.Label(page, text="Extra", bg=BG_MAIN, fg=TEXT, font=("Segoe UI", 21, "bold")).pack(anchor="w")
+        ehdr = tk.Frame(page, bg=BG_MAIN)
+        ehdr.pack(fill="x", pady=(0, 14))
+        el = tk.Frame(ehdr, bg=BG_MAIN)
+        el.pack(side="left")
+        tk.Label(el, text="Extra", bg=BG_MAIN, fg=TEXT, font=("Segoe UI", 21, "bold")).pack(anchor="w")
         tk.Label(
-            page,
+            el,
             text="Automations that run alongside fishing (pure click/key sequences)",
             bg=BG_MAIN,
             fg=TEXT_SUB,
             font=("Segoe UI", 10),
-        ).pack(anchor="w", pady=(2, 16))
+        ).pack(anchor="w", pady=(2, 0))
+        self._extra_count_pill = self._card(ehdr, bg=ACCENT_TINT, border=ACCENT_BORDER, radius=8)
+        self._extra_count_pill.pack(side="right", pady=8)
+        self._extra_count_var = tk.StringVar(value="0 active")
+        self._extra_count_lbl = tk.Label(
+            self._extra_count_pill,
+            textvariable=self._extra_count_var,
+            bg=ACCENT_TINT,
+            fg=ACCENT,
+            font=("Segoe UI", 9, "bold"),
+        )
+        self._extra_count_lbl.pack(padx=10, pady=4)
 
         u = self.config.utilities
         self._auto_aquarium_var = tk.BooleanVar(value=u.auto_aquarium_enabled)
@@ -898,6 +951,9 @@ class MacroApp:
 
             self._extra_status_vars[key] = st_var
             self._extra_status_lbls[key] = st_lbl
+            self._extra_status_pills[key] = st_pill
+            self._extra_cards[key] = card
+            self._extra_bool_vars[key] = bool_var
 
             if inline_cfg is not None:
                 l1, v1, l2, v2, point_spec = inline_cfg
@@ -965,6 +1021,7 @@ class MacroApp:
                         self._extra_detail_frames[k].pack(fill="x")
                     else:
                         self._extra_detail_frames[k].pack_forget()
+                self._refresh_extra_active_badge()
                 self._apply_and_save()
 
             def _card_hover(hovered: bool, bv=bool_var, c=card):
@@ -975,6 +1032,20 @@ class MacroApp:
                 w.bind("<Button-1>", lambda _e, fn=_toggle: fn())
                 w.bind("<Enter>", lambda _e, fn=_card_hover: fn(True))
                 w.bind("<Leave>", lambda _e, fn=_card_hover: fn(False))
+
+        self._refresh_extra_active_badge()
+
+    def _refresh_extra_active_badge(self) -> None:
+        if not hasattr(self, "_extra_count_var"):
+            return
+        active_n = sum(1 for bv in self._extra_bool_vars.values() if bv.get())
+        self._extra_count_var.set(f"● {active_n} active" if active_n > 0 else "0 active")
+        bg = ACCENT_TINT if active_n > 0 else BG_CARD
+        bd = ACCENT_BORDER if active_n > 0 else BORDER
+        fg = ACCENT if active_n > 0 else TEXT_DIM
+        self._extra_count_lbl.configure(bg=bg, fg=fg)
+        if HAS_CTK:
+            self._extra_count_pill.configure(fg_color=bg, border_color=bd)
 
     # ================================================================== Page 3: Overlay
 
@@ -1150,7 +1221,7 @@ class MacroApp:
             hover=BG_SURFACE,
             fg=TEXT,
             border=BORDER,
-            width=120,
+            width=112,
             height=34,
         ).pack(side="right", pady=4)
         self._test_vision_btn = self._action_btn(
@@ -1161,10 +1232,22 @@ class MacroApp:
             hover=BG_SURFACE_HOVER,
             fg=ACCENT,
             border=ACCENT_BORDER,
-            width=106,
+            width=98,
             height=34,
         )
-        self._test_vision_btn.pack(side="right", padx=(0, 8), pady=4)
+        self._test_vision_btn.pack(side="right", padx=(0, 7), pady=4)
+        self._test_shake_btn = self._action_btn(
+            hdr,
+            "Test Shake",
+            command=self._test_shake_now,
+            bg=BG_SURFACE,
+            hover=BG_SURFACE_HOVER,
+            fg=TEXT,
+            border=BORDER,
+            width=96,
+            height=34,
+        )
+        self._test_shake_btn.pack(side="right", padx=(0, 7), pady=4)
 
         # Hero Status Card
         self._cal_hero_card = self._card(page, border="#352B57")
@@ -1495,10 +1578,10 @@ class MacroApp:
         self._pref_save_btn.configure(command=lambda: self._save_with_feedback(self._pref_save_btn, "Saved ✓"))
         self._pref_save_btn.pack(side="right", pady=4)
 
-        # Card 1: Advanced PD Controller
+        # Card 1: Advanced PD & Shake Controller
         pd_card = self._card(page)
         pd_card.pack(fill="x", pady=(0, 10))
-        tk.Label(pd_card, text="REELING CONTROLLER", bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 8, "bold")).pack(
+        tk.Label(pd_card, text="REELING & SHAKE CONTROLLER", bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 8, "bold")).pack(
             anchor="w", padx=16, pady=(11, 5)
         )
         self._kd_bar_var = self._pref_slider(pd_card, "kd_bar", "Kd Bar (inertia damping)", 0.0, 0.8, self.config.pd.kd_bar, 0.01)
@@ -1506,6 +1589,8 @@ class MacroApp:
         self._deadzone_var = self._pref_slider(pd_card, "deadzone", "Deadzone (px)", 0.0, 14.0, self.config.pd.deadzone_px, 0.5)
         self._edge_clamp_var = self._pref_slider(pd_card, "edge", "Edge clamp ratio", 0.02, 0.16, self.config.pd.edge_clamp_ratio, 0.005)
         self._cast_hold_var = self._pref_slider(pd_card, "cast_hold", "Cast hold duration (ms)", 150, 1300, float(self.config.cast.hold_ms), 10)
+        self._shake_delay_var = self._pref_slider(pd_card, "shake_delay", "Shake click delay (ms)", 60, 220, float(self.config.shake.click_delay_ms), 5)
+        self._shake_timeout_var = self._pref_slider(pd_card, "shake_timeout", "Shake timeout (s)", 6.0, 25.0, float(self.config.shake.timeout_s), 1.0)
         self._cooldown_var = self._pref_slider(pd_card, "cooldown", "Post-catch cooldown (ms)", 300, 2600, float(self.config.timing.cooldown_ms), 50)
 
         tk.Frame(pd_card, height=1, bg=DIVIDER).pack(fill="x", padx=16, pady=(6, 8))
@@ -1683,6 +1768,8 @@ class MacroApp:
         self._tracking_style_var.set(style)
         self.config.tracking_style = style
         self.config.pd.tracking_method = style
+        if hasattr(self, "_active_prof_tag_var"):
+            self._active_prof_tag_var.set(style.upper())
         presets = {
             "Auto": (1.25, 0.24, 0.08, 3.5),
             "Hybrid": (1.25, 0.24, 0.08, 3.5),
@@ -1709,14 +1796,20 @@ class MacroApp:
         spd = self._shake_speed_var.get()
         if spd == "Auto":
             self.config.shake.mode = "auto"
-            self.config.shake.click_delay_ms = 120
+            self.config.shake.click_delay_ms = 95
             self.config.shake.nav_delay_ms = 95
         elif spd == "Click Vision":
             self.config.shake.mode = "click"
-            self.config.shake.click_delay_ms = 115
+            self.config.shake.click_delay_ms = 90
         else:
             self.config.shake.mode = "navigation"
             self.config.shake.nav_delay_ms = {"Ultra": 65, "Fast": 90, "Normal": 135}.get(spd, 95)
+        if hasattr(self, "_shake_sub_var"):
+            self._shake_sub_var.set(self._describe_shake_mode(spd))
+        if hasattr(self, "_shake_delay_var"):
+            self._shake_delay_var.set(float(self.config.shake.click_delay_ms))
+            if "shake_delay" in self._pref_slider_vars:
+                self._pref_slider_vars["shake_delay"].set(self._fmt_num(float(self.config.shake.click_delay_ms)))
         self.config.utilities.rod_slot_key = self._rod_slot_var.get()
         self.config.session_mode = self._session_mode_var.get()
         self._sess_mode_var.set(
@@ -1766,6 +1859,8 @@ class MacroApp:
     def _apply_profile(self, prof: RodProfile) -> None:
         prof.apply_to(self.config)
         self._active_prof_var.set(prof.name)
+        if hasattr(self, "_active_prof_tag_var"):
+            self._active_prof_tag_var.set(prof.pd.tracking_method.upper())
         self._tracking_style_var.set(prof.pd.tracking_method)
         self._cast_mode_var.set("Visual Perfect" if prof.cast.use_visual_meter else "Timed")
         if prof.shake.mode == "auto":
@@ -1779,6 +1874,8 @@ class MacroApp:
                 else ("Fast" if prof.shake.nav_delay_ms <= 105 else "Normal")
             )
         self._shake_speed_var.set(shake_lbl)
+        if hasattr(self, "_shake_sub_var"):
+            self._shake_sub_var.set(self._describe_shake_mode(shake_lbl))
         self._smooth_var.set(prof.pd.kp)
         self._smooth_txt.set(f"{prof.pd.kp:.2f}")
         self._kd_bar_var.set(prof.pd.kd_bar)
@@ -1786,6 +1883,10 @@ class MacroApp:
         self._deadzone_var.set(prof.pd.deadzone_px)
         self._edge_clamp_var.set(prof.pd.edge_clamp_ratio)
         self._cast_hold_var.set(float(prof.cast.hold_ms))
+        if hasattr(self, "_shake_delay_var"):
+            self._shake_delay_var.set(float(prof.shake.click_delay_ms))
+        if hasattr(self, "_shake_timeout_var"):
+            self._shake_timeout_var.set(float(prof.shake.timeout_s))
         self._adaptive_bar_var.set(prof.pd.adaptive_bar_scaling)
         self._invert_dir_var.set(prof.pd.invert_direction)
         for k, v in [
@@ -1794,6 +1895,8 @@ class MacroApp:
             ("deadzone", prof.pd.deadzone_px),
             ("edge", prof.pd.edge_clamp_ratio),
             ("cast_hold", float(prof.cast.hold_ms)),
+            ("shake_delay", float(prof.shake.click_delay_ms)),
+            ("shake_timeout", float(prof.shake.timeout_s)),
         ]:
             if k in self._pref_slider_vars:
                 self._pref_slider_vars[k].set(self._fmt_num(v))
@@ -1845,7 +1948,12 @@ class MacroApp:
                     self._wh_enabled_var.set(True)
                     if "webhooks" in self._extra_status_vars:
                         self._extra_status_vars["webhooks"].set("• On")
-                        self._extra_status_lbls["webhooks"].configure(fg=ACCENT)
+                        self._extra_status_lbls["webhooks"].configure(fg=ACCENT, bg=ACCENT_TINT)
+                        if HAS_CTK and "webhooks" in self._extra_status_pills:
+                            self._extra_status_pills["webhooks"].configure(fg_color=ACCENT_TINT, border_color=ACCENT_BORDER)
+                        if HAS_CTK and "webhooks" in self._extra_cards:
+                            self._extra_cards["webhooks"].configure(border_color="#352B57")
+                    self._refresh_extra_active_badge()
                     self.engine.update_config(self.config)
                     save_config(self.config, self.config_path)
                 else:
@@ -1975,6 +2083,50 @@ class MacroApp:
                 f"Checked {source_label} ({roi_rect.width}×{roi_rect.height}px ROI). Start reeling a fish in Roblox, then click Test Vision."
             )
             self.push_log(f"Test Vision: no active bar found in {source_label} ROI ({roi_rect.width}x{roi_rect.height})")
+
+    def _test_shake_now(self) -> None:
+        """Grab one snapshot of shake_roi right now and verify whether tidecast locates the Shake button."""
+        win_rect = self.input_driver.get_window_rect(self.config.window_title)
+        source_label = self.config.window_title if win_rect is not None else "Primary monitor"
+        if win_rect is None:
+            win_rect = self.capturer.get_primary_screen_rect()
+        roi_rect = self.config.shake_roi.to_rect(win_rect)
+        try:
+            frame = self.capturer.grab(roi_rect)
+            sdet = detect_shake_button(
+                frame,
+                self.config.colors.shake_button,
+                min_blob_pixels=self.config.shake.min_blob_pixels,
+            )
+        except Exception as exc:
+            self._cal_hero_title_var.set("●  Shake Capture Error")
+            self._cal_hero_title_lbl.configure(fg=ROSE)
+            if HAS_CTK and hasattr(self, "_cal_hero_card"):
+                self._cal_hero_card.configure(border_color="#592434")
+            self._cal_hero_sub_var.set(f"Could not capture {source_label}: {exc}")
+            self.push_log(f"Test Shake error: {exc}")
+            return
+
+        if sdet.found:
+            abs_x = roi_rect.left + sdet.rel_x
+            abs_y = roi_rect.top + sdet.rel_y
+            self._cal_hero_title_var.set(f"●  Shake Target Found · ({abs_x}, {abs_y})")
+            self._cal_hero_title_lbl.configure(fg=GREEN)
+            if HAS_CTK and hasattr(self, "_cal_hero_card"):
+                self._cal_hero_card.configure(border_color="#24593C")
+            self._cal_hero_sub_var.set(
+                f"{source_label} · {sdet.pixel_count} bright px inside {roi_rect.width}×{roi_rect.height}px Shake ROI · Ready."
+            )
+            self.push_log(f"Test Shake FOUND at ({abs_x}, {abs_y}), {sdet.pixel_count}px")
+        else:
+            self._cal_hero_title_var.set("●  Shake Ready · No Shake Button Visible")
+            self._cal_hero_title_lbl.configure(fg=AMBER)
+            if HAS_CTK and hasattr(self, "_cal_hero_card"):
+                self._cal_hero_card.configure(border_color="#594624")
+            self._cal_hero_sub_var.set(
+                f"Checked {source_label} ({roi_rect.width}×{roi_rect.height}px Shake ROI). Cast in Roblox until Shake appears, then click Test Shake."
+            )
+            self.push_log(f"Test Shake: no Shake button found in {source_label} ROI ({roi_rect.width}x{roi_rect.height})")
 
     def _set_swatch_color(self, key: str, hex_col: str) -> None:
         sw = self._cal_color_swatches.get(key)
@@ -2158,6 +2310,10 @@ class MacroApp:
         self.config.pd.adaptive_bar_scaling = bool(self._adaptive_bar_var.get())
         self.config.pd.invert_direction = bool(self._invert_dir_var.get())
         self.config.cast.hold_ms = int(round(self._cast_hold_var.get()))
+        if hasattr(self, "_shake_delay_var"):
+            self.config.shake.click_delay_ms = int(round(self._shake_delay_var.get()))
+        if hasattr(self, "_shake_timeout_var"):
+            self.config.shake.timeout_s = round(float(self._shake_timeout_var.get()), 1)
         self.config.timing.cooldown_ms = int(round(self._cooldown_var.get()))
         self.config.shake.ui_nav_key = self._ui_nav_var.get().strip() or "\\"
 
@@ -2461,6 +2617,13 @@ class MacroApp:
         self._stat_vars["lost"].set(str(snap.lost))
         self._stat_vars["rate"].set(f"{snap.success_rate:.0f}%" if finished > 0 else "—")
         self._stat_vars["time"].set(self._fmt_uptime(snap.uptime_s))
+        if hasattr(self, "_stat_sub_vars"):
+            self._stat_sub_vars["caught"].set(f"{snap.catches_per_hour:.1f} / hr · streak {snap.streak}")
+            self._stat_sub_vars["lost"].set(f"{snap.timeouts} timeout" + ("" if snap.timeouts == 1 else "s"))
+            self._stat_sub_vars["rate"].set(
+                f"avg {snap.avg_reel_s:.1f}s reel" if snap.avg_reel_s > 0 else "avg — reel"
+            )
+            self._stat_sub_vars["time"].set(f"{snap.attempts} cast" + ("" if snap.attempts == 1 else "s"))
         if self.config.pd.tracking_method.lower() == "auto" and snap.detected_rod:
             self._active_prof_var.set(snap.detected_rod)
         else:
@@ -2472,9 +2635,16 @@ class MacroApp:
                 else self.config.pd.tracking_method.upper()
             )
             self._active_prof_tag_var.set(eff)
-        self._sess_live_bar_var.set(
-            f"Tracker: {state_pretty} · {snap.fps:0.0f} FPS" + (" · M1" if snap.mouse_down else "")
-        )
+        if snap.state == MacroState.SHAKING:
+            m_tag = snap.shake_method or "Vision"
+            self._sess_live_bar_var.set(
+                f"Shake: {snap.shake_clicks} hits · {m_tag}"
+                + (f" · {snap.shake_blocked} skip" if snap.shake_blocked > 0 else "")
+            )
+        else:
+            self._sess_live_bar_var.set(
+                f"Tracker: {state_pretty} · {snap.fps:0.0f} FPS" + (" · M1" if snap.mouse_down else "")
+            )
 
         if self.overlay.visible:
             fallback_rect = self.input_driver.get_window_rect(self.config.window_title)

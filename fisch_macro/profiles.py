@@ -49,7 +49,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=700, jitter_ms=25, post_cast_delay_ms=650),
-        shake=ShakeParams(mode="auto", nav_delay_ms=95, click_delay_ms=120),
+        shake=ShakeParams(mode="auto", nav_delay_ms=95, click_delay_ms=95),
     ),
     "Balanced (All-Rounder)": RodProfile(
         name="Balanced (All-Rounder)",
@@ -69,7 +69,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=580, jitter_ms=25, post_cast_delay_ms=420),
-        shake=ShakeParams(mode="navigation", nav_delay_ms=90, click_delay_ms=120),
+        shake=ShakeParams(mode="auto", nav_delay_ms=90, click_delay_ms=95),
     ),
     "Tryhard Rod (Predict)": RodProfile(
         name="Tryhard Rod (Predict)",
@@ -89,7 +89,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=600, jitter_ms=18, post_cast_delay_ms=380),
-        shake=ShakeParams(mode="navigation", nav_delay_ms=75, click_delay_ms=105),
+        shake=ShakeParams(mode="auto", nav_delay_ms=75, click_delay_ms=85),
     ),
     "Dusk Wire Rod (Predict)": RodProfile(
         name="Dusk Wire Rod (Predict)",
@@ -109,7 +109,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=590, jitter_ms=20, post_cast_delay_ms=390),
-        shake=ShakeParams(mode="navigation", nav_delay_ms=80, click_delay_ms=110),
+        shake=ShakeParams(mode="auto", nav_delay_ms=80, click_delay_ms=88),
     ),
     "Heaven's Rod (Spam)": RodProfile(
         name="Heaven's Rod (Spam)",
@@ -128,7 +128,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=550, jitter_ms=25, post_cast_delay_ms=430),
-        shake=ShakeParams(mode="navigation", nav_delay_ms=88, click_delay_ms=120),
+        shake=ShakeParams(mode="auto", nav_delay_ms=88, click_delay_ms=95),
     ),
     "Onirifalx (Spam / High-Control)": RodProfile(
         name="Onirifalx (Spam / High-Control)",
@@ -147,7 +147,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=520, jitter_ms=20, post_cast_delay_ms=380),
-        shake=ShakeParams(mode="navigation", nav_delay_ms=78, click_delay_ms=110),
+        shake=ShakeParams(mode="auto", nav_delay_ms=78, click_delay_ms=88),
     ),
     "Seraphic Rod (Hybrid)": RodProfile(
         name="Seraphic Rod (Hybrid)",
@@ -166,7 +166,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=540, jitter_ms=22, post_cast_delay_ms=400),
-        shake=ShakeParams(mode="navigation", nav_delay_ms=82, click_delay_ms=115),
+        shake=ShakeParams(mode="auto", nav_delay_ms=82, click_delay_ms=90),
     ),
     "Rod of the Depths (Hybrid)": RodProfile(
         name="Rod of the Depths (Hybrid)",
@@ -185,7 +185,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=560, jitter_ms=25, post_cast_delay_ms=410),
-        shake=ShakeParams(mode="navigation", nav_delay_ms=85, click_delay_ms=118),
+        shake=ShakeParams(mode="auto", nav_delay_ms=85, click_delay_ms=92),
     ),
     "No-Life Rod (Predict)": RodProfile(
         name="No-Life Rod (Predict)",
@@ -205,7 +205,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=510, jitter_ms=20, post_cast_delay_ms=360),
-        shake=ShakeParams(mode="navigation", nav_delay_ms=75, click_delay_ms=105),
+        shake=ShakeParams(mode="auto", nav_delay_ms=75, click_delay_ms=85),
     ),
     "Sovereign Rod (Hybrid)": RodProfile(
         name="Sovereign Rod (Hybrid)",
@@ -224,7 +224,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=540, jitter_ms=20, post_cast_delay_ms=380),
-        shake=ShakeParams(mode="navigation", nav_delay_ms=80, click_delay_ms=110),
+        shake=ShakeParams(mode="auto", nav_delay_ms=80, click_delay_ms=88),
     ),
     "Polaris / Fast-Cast AFK": RodProfile(
         name="Polaris / Fast-Cast AFK",
@@ -243,7 +243,7 @@ BUILTIN_PROFILES: Dict[str, RodProfile] = {
             adaptive_bar_scaling=True,
         ),
         cast=CastParams(hold_ms=420, jitter_ms=18, post_cast_delay_ms=290),
-        shake=ShakeParams(mode="navigation", nav_delay_ms=65, click_delay_ms=95),
+        shake=ShakeParams(mode="auto", nav_delay_ms=65, click_delay_ms=80),
     ),
 }
 

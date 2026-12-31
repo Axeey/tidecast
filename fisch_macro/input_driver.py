@@ -180,7 +180,6 @@ _VK_MAP: dict[str, int] = {
     "down": 0x28,
     "\\": 0xDC,
     "backslash": 0xDC,
-    "#": 0xBF,
     "/": 0xBF,
     "`": 0xC0,
     "s": 0x53,
@@ -319,11 +318,12 @@ class WindowsInputDriver:
             self.mouse_up()
 
     def move_to(self, x: int, y: int) -> None:
-        """Move cursor to (x, y) with a 2px reversible relative nudge so Roblox registers hover state."""
+        """Move cursor to (x, y) with a 2px relative nudge + re-anchor so Roblox registers hover without drift."""
         self._user32.SetCursorPos(int(x), int(y))
         self._send_mouse(MOUSEEVENTF_MOVE, dx=2, dy=1)
         time.sleep(0.008)
         self._send_mouse(MOUSEEVENTF_MOVE, dx=-2, dy=-1)
+        self._user32.SetCursorPos(int(x), int(y))
 
     def click_at(self, x: int, y: int) -> None:
         """

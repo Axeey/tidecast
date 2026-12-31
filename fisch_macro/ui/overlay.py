@@ -95,7 +95,7 @@ def draw_hud_card(
     if logo_photo is not None:
         c.create_image(14, 14, anchor="nw", image=logo_photo)
     c.create_text(38, 23, anchor="w", text="tidecast.", fill=TEXT, font=("Segoe UI", 11, "bold"))
-    c.create_text(114, 24, anchor="w", text=f"v{__version__}", fill=DIM, font=("Consolas", 8, "bold"))
+    c.create_text(118, 24, anchor="w", text=f"v{__version__}", fill="#7D8294", font=("Consolas", 8, "bold"))
     det = snap.detection
     if det and det.active:
         conn_txt, conn_col, badge_fill, badge_bd = "● LOCKED", "#4ADE80", "#11241B", "#23523B"
@@ -113,17 +113,33 @@ def draw_hud_card(
     right_stat = f"{snap.success_rate:.0f}%" if snap.attempts > 0 else f"{snap.fps:0.0f} fps"
     c.create_text(width - 14, 62, anchor="e", text=right_stat, fill=ACCENT, font=("Segoe UI", 14, "bold"))
 
-    action_sub = (
-        f"{state_label} · holding M1"
-        if snap.mouse_down
-        else f"{state_label} · releasing M1" if snap.state == MacroState.REELING else snap.last_event[:34]
-    )
+    if snap.state == MacroState.REELING:
+        action_sub = "Reeling · holding M1" if snap.mouse_down else "Reeling · releasing M1"
+    elif snap.state == MacroState.SHAKING:
+        method_tag = snap.shake_method or "Vision"
+        if method_tag == "UI Nav":
+            action_sub = "UI Navigation keyboard backup"
+        elif snap.shake_blocked > 0:
+            action_sub = f"Vision click · {snap.shake_blocked} static filtered"
+        else:
+            action_sub = "Vision click · scanning Shake ROI"
+    else:
+        action_sub = snap.last_event[:36]
     c.create_text(14, 82, anchor="w", text=action_sub, fill=MUTED, font=("Segoe UI", 8))
 
     # Mini tracking rail (rounded well, mapped 1:1 to true detected track_left..track_right)
     rx0, ry0, rx1, ry1 = 14, 97, width - 14, 117
     rw = rx1 - rx0
-    _rounded_rect(c, rx0, ry0, rx1, ry1, r=6, fill="#12131A", outline="#232531", width=1)
+    on_fish = bool(
+        det
+        and det.active
+        and det.bar_left is not None
+        and det.bar_right is not None
+        and det.fish_x is not None
+        and det.bar_left <= det.fish_x <= det.bar_right
+    )
+    rail_outline = "#2A6046" if on_fish else ("#3F3466" if (det and det.active) else "#232531")
+    _rounded_rect(c, rx0, ry0, rx1, ry1, r=6, fill="#12131A", outline=rail_outline, width=1)
 
     reel_rect = snap.reel_rect
     if det and det.active and reel_rect and reel_rect.width > 0:
@@ -137,10 +153,38 @@ def draw_hud_card(
         if det.bar_left is not None and det.bar_right is not None:
             bx0 = max(rx0 + 2, min(rx1 - 6, rx0 + (det.bar_left - t_off) * scale))
             bx1 = max(bx0 + 6, min(rx1 - 2, rx0 + (det.bar_right - t_off) * scale))
-            _rounded_rect(c, bx0, ry0 + 2, bx1, ry1 - 2, r=4, fill=ACCENT_FILL, outline=ACCENT, width=1)
+            _rounded_rect(
+                c,
+                bx0,
+                ry0 + 2,
+                bx1,
+                ry1 - 2,
+                r=4,
+                fill="#193326" if on_fish else ACCENT_FILL,
+                outline="#4ADE80" if on_fish else ACCENT,
+                width=1,
+            )
         if det.fish_x is not None:
             fx = max(rx0 + 4, min(rx1 - 4, rx0 + (det.fish_x - t_off) * scale))
             c.create_rectangle(fx - 1.5, ry0 + 3, fx + 1.5, ry1 - 3, fill="#FFFFFF", outline="")
+    elif snap.state == MacroState.SHAKING:
+        shake_rail_txt = (
+            f"●  {snap.shake_clicks} Shake hit" + ("" if snap.shake_clicks == 1 else "s")
+            if snap.shake_clicks > 0
+            else (
+                "●  UI Navigation active"
+                if snap.shake_method == "UI Nav"
+                else "●  Waiting for Shake button…"
+            )
+        )
+        c.create_text(
+            (rx0 + rx1) / 2.0,
+            (ry0 + ry1) / 2.0,
+            anchor="center",
+            text=shake_rail_txt,
+            fill=ACCENT,
+            font=("Segoe UI", 8, "bold"),
+        )
     else:
         mid = (rx0 + rx1) / 2
         _rounded_rect(c, mid - 24, ry0 + 2, mid + 24, ry1 - 2, r=4, fill="#1B1926", outline="#322B4B", width=1)
@@ -182,11 +226,13 @@ def draw_hud_card(
     # Profile / Auto-Detected Rod line
     c.create_text(14, 231, anchor="w", text="ROD", fill=DIM, font=("Segoe UI", 7, "bold"))
     rod_display = (
-        snap.detected_rod
+        snap.detected_rod.removeprefix("Auto · ")
         if (config.pd.tracking_method.lower() == "auto" and snap.detected_rod)
         else config.active_profile
     )
-    c.create_text(48, 231, anchor="w", text=rod_display[:28], fill=TEXT, font=("Segoe UI", 9, "bold"))
+    if len(rod_display) > 27:
+        rod_display = rod_display[:26].rstrip() + "…"
+    c.create_text(48, 231, anchor="w", text=rod_display, fill=TEXT, font=("Segoe UI", 9, "bold"))
 
     # 2x2 Rounded Mini Status Pills with indicator dots
     eff_track = config.pd.tracking_method
@@ -219,14 +265,14 @@ def draw_hud_card(
         dot_y = py0 + ph / 2.0
         c.create_oval(
             px0 + 8,
-            dot_y - 2.5,
-            px0 + 13,
-            dot_y + 2.5,
+            dot_y - 3.0,
+            px0 + 14,
+            dot_y + 3.0,
             fill=ACCENT if active else "#454957",
             outline="",
         )
         c.create_text(
-            px0 + 19,
+            px0 + 20,
             dot_y,
             anchor="w",
             text=ptxt[:16],

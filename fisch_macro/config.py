@@ -344,6 +344,16 @@ class MacroConfig:
         if not str(updates.source or "").strip():
             updates.source = defaults.updates.source
 
+        shake_roi = _roi("shake_roi", defaults.shake_roi)
+        # Auto-migrate exact legacy narrow default shake_roi (v2.2.0/v2.2.1) -> wider v2.2.2+ ROI
+        if (
+            abs(shake_roi.x - 0.14) < 1e-4
+            and abs(shake_roi.y - 0.18) < 1e-4
+            and abs(shake_roi.w - 0.72) < 1e-4
+            and abs(shake_roi.h - 0.60) < 1e-4
+        ):
+            shake_roi = defaults.shake_roi
+
         return cls(
             active_profile=str(data.get("active_profile", defaults.active_profile)),
             tracking_style=str(data.get("tracking_style", defaults.tracking_style)),
@@ -354,7 +364,7 @@ class MacroConfig:
             ),
             show_overlay=bool(data.get("show_overlay", defaults.show_overlay)),
             reel_roi=_roi("reel_roi", defaults.reel_roi),
-            shake_roi=_roi("shake_roi", defaults.shake_roi),
+            shake_roi=shake_roi,
             cast_roi=_roi("cast_roi", defaults.cast_roi),
             colors=colors,
             pd=_sub(PDParams, "pd", defaults.pd),

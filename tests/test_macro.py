@@ -1015,6 +1015,116 @@ class TestZeroConfigAutomation(unittest.TestCase):
         finally:
             engine.stop()
 
+    def test_shake_motion_delta_beats_static_avatar_on_first_frame(self) -> None:
+        """A newly appeared Shake button must immediately beat a larger static white avatar when prev_frame_bgr is provided."""
+        colors = VisionColors()
+        prev = np.zeros((420, 960, 3), dtype=np.uint8)
+        prev[:, :] = (120, 90, 45)
+        # Static white avatar shirt with dark belt on left
+        prev[150:240, 180:290] = (252, 252, 252)
+        prev[190:202, 195:275] = (28, 28, 32)
+
+        curr = prev.copy()
+        # Brand-new smaller Shake button pops up on right
+        curr[210:250, 740:820] = (255, 255, 255)
+        curr[224:236, 755:805:4] = (25, 25, 30)
+
+        det = detect_shake_button(curr, colors.shake_button, prev_frame_bgr=prev)
+        self.assertTrue(det.found)
+        self.assertTrue(det.newly_appeared)
+        self.assertGreater(det.rel_x, 700)
+
+    def test_shaded_night_shake_button_detection(self) -> None:
+        """A slightly shaded/tinted night-time Shake button should still be detected reliably."""
+        colors = VisionColors()
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        frame[:, :] = (40, 32, 22)
+        # Night-tinted Shake button (BGR 218, 210, 208) with dark text
+        frame[160:200, 410:490] = (218, 210, 208)
+        frame[174:186, 424:476:4] = (32, 32, 38)
+
+        det = detect_shake_button(frame, colors.shake_button)
+        self.assertTrue(det.found)
+        self.assertAlmostEqual(det.rel_x, 450, delta=12)
+        self.assertAlmostEqual(det.rel_y, 180, delta=12)
+
+    def test_shake_vanish_verification_and_live_telemetry(self) -> None:
+        """Clicking a real Shake button that vanishes and relocates should increment confirmed shake_clicks without blacklisting."""
+        cfg = MacroConfig()
+        cfg.cast.hold_ms = 25
+        cfg.cast.jitter_ms = 0
+        cfg.cast.post_cast_delay_ms = 10
+        cfg.shake.mode = "auto"
+        cfg.shake.click_delay_ms = 20
+        cfg.shake.timeout_s = 2.0
+
+        class MovingShakeCapturer:
+            def __init__(self, drv_ref: MockInputDriver) -> None:
+                self.win = Rect(0, 0, 1280, 720)
+                self.drv = drv_ref
+                self.targets = [(260, 220), (760, 260), (500, 160)]
+                self.stage = 0
+
+            def get_primary_screen_rect(self) -> Rect:
+                return self.win
+
+            def grab(self, rect: Rect) -> np.ndarray:
+                frame = np.zeros((rect.height, rect.width, 3), dtype=np.uint8)
+                frame[:, :] = (110, 80, 40)
+                if rect.height > 260:  # Shake ROI
+                    # Advance button whenever last click landed near current target
+                    if self.stage < len(self.targets):
+                        tx, ty = self.targets[self.stage]
+                        for ev in self.drv.events:
+                            if ev[0] == "click_at":
+                                rx = ev[1] - rect.left
+                                ry = ev[2] - rect.top
+                                if abs(rx - tx) <= 45 and abs(ry - ty) <= 35:
+                                    self.stage += 1
+                                    break
+                    if self.stage < len(self.targets):
+                        tx, ty = self.targets[self.stage]
+                        frame[ty - 18 : ty + 18, tx - 38 : tx + 38] = (255, 255, 255)
+                        frame[ty - 5 : ty + 6, tx - 24 : tx + 24 : 4] = (25, 25, 30)
+                return frame
+
+            def close(self) -> None:
+                pass
+
+        drv = MockInputDriver(focused=True)
+        drv.window_rect = Rect(0, 0, 1280, 720)
+        cap = MovingShakeCapturer(drv)
+        engine = MacroEngine(cfg, cap, drv)
+        engine.start()
+        try:
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                snap = engine.snapshot()
+                if snap.shake_clicks >= 2:
+                    break
+                time.sleep(0.02)
+            snap = engine.snapshot()
+            self.assertGreaterEqual(snap.shake_clicks, 2, f"Expected >=2 confirmed shakes, got {snap.shake_clicks}")
+            self.assertEqual(snap.shake_blocked, 0, "Real vanishing Shake buttons must never be blacklisted")
+        finally:
+            engine.stop()
+
+    def test_legacy_narrow_shake_roi_auto_migrates_preserving_custom_rois(self) -> None:
+        """Exact legacy default shake_roi (0.14, 0.18, 0.72, 0.60) should auto-migrate; custom user ROIs must stay untouched."""
+        legacy = MacroConfig.from_dict(
+            {"shake_roi": {"x": 0.14, "y": 0.18, "w": 0.72, "h": 0.60}}
+        )
+        self.assertAlmostEqual(legacy.shake_roi.x, 0.06, places=4)
+        self.assertAlmostEqual(legacy.shake_roi.y, 0.12, places=4)
+        self.assertAlmostEqual(legacy.shake_roi.w, 0.88, places=4)
+        self.assertAlmostEqual(legacy.shake_roi.h, 0.72, places=4)
+
+        custom = MacroConfig.from_dict(
+            {"shake_roi": {"x": 0.20, "y": 0.25, "w": 0.50, "h": 0.45}}
+        )
+        self.assertAlmostEqual(custom.shake_roi.x, 0.20, places=4)
+        self.assertAlmostEqual(custom.shake_roi.w, 0.50, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

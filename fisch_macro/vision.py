@@ -35,6 +35,7 @@ class ShakeDetection:
     rel_x: int = 0
     rel_y: int = 0
     pixel_count: int = 0
+    newly_appeared: bool = False
 
 
 def color_mask_bgr(frame_bgr: np.ndarray, spec: ColorSpec) -> np.ndarray:
@@ -707,6 +708,35 @@ def detect_minigame_bar(
     )
 
 
+def _shake_white_mask(frame_bgr: np.ndarray, shake_color: ColorSpec) -> np.ndarray:
+    """Return 2D boolean mask matching calibrated shake_color or bright-neutral Shake button fills."""
+    cmin = np.min(frame_bgr, axis=2)
+    cmax = np.max(frame_bgr, axis=2)
+    sat = cmax.astype(np.int16) - cmin.astype(np.int16)
+    return color_mask_bgr(frame_bgr, shake_color) | ((cmin >= 205) & (sat <= 34))
+
+
+def shake_spot_white_pixels(
+    frame_bgr: np.ndarray,
+    shake_color: ColorSpec,
+    rel_x: int,
+    rel_y: int,
+    radius: int = 34,
+) -> int:
+    """Count bright Shake-colored pixels inside a local window around (rel_x, rel_y)."""
+    if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 4 or frame_bgr.shape[1] < 4:
+        return 0
+    h, w = frame_bgr.shape[:2]
+    y0 = max(0, int(rel_y) - radius)
+    y1 = min(h, int(rel_y) + radius + 1)
+    x0 = max(0, int(rel_x) - radius)
+    x1 = min(w, int(rel_x) + radius + 1)
+    if y1 <= y0 or x1 <= x0:
+        return 0
+    patch = frame_bgr[y0:y1, x0:x1]
+    return int(np.count_nonzero(_shake_white_mask(patch, shake_color)))
+
+
 def detect_shake_button(
     frame_bgr: np.ndarray,
     shake_color: ColorSpec,
@@ -714,24 +744,30 @@ def detect_shake_button(
     grid_cell: int = 24,
     exclude_points: Optional[list[Tuple[int, int]]] = None,
     exclude_radius: int = 38,
+    prev_frame_bgr: Optional[np.ndarray] = None,
 ) -> ShakeDetection:
     """
     Locate the Fisch Shake UI button inside the Shake ROI.
     Uses calibrated shake_color plus shaded/night bright-neutral fallback, masks out
     blacklisted static spots (e.g. white avatars/rocks that didn't disappear when clicked),
-    rejects giant uniform sky/cloud sheets, and prioritizes compact button blobs with
-    dark interior text ('Shake').
+    rejects giant uniform sky/cloud sheets, prioritizes compact button blobs with dark
+    interior text ('Shake'), and gives a strong priority boost to newly-appeared buttons
+    when `prev_frame_bgr` is supplied.
     """
     if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 4 or frame_bgr.shape[1] < 4:
         return ShakeDetection(found=False)
 
     h, w = frame_bgr.shape[:2]
-    cmin = np.min(frame_bgr, axis=2)
     cmax = np.max(frame_bgr, axis=2)
-    sat = cmax.astype(np.int16) - cmin.astype(np.int16)
 
-    # Calibrated color OR crisp bright-neutral button fill (tolerates mild night/cave shading)
-    mask = color_mask_bgr(frame_bgr, shake_color) | ((cmin >= 222) & (sat <= 26))
+    # Calibrated color OR crisp bright-neutral button fill (tolerates night/cave/aurora shading)
+    mask = _shake_white_mask(frame_bgr, shake_color)
+
+    # Optional temporal-delta mask: pixels that newly became Shake-white since the previous frame
+    new_mask: Optional[np.ndarray] = None
+    if prev_frame_bgr is not None and prev_frame_bgr.shape == frame_bgr.shape:
+        prev_white = _shake_white_mask(prev_frame_bgr, shake_color)
+        new_mask = mask & (~prev_white)
 
     # Mask out previously blacklisted static background spots (avatars, rocks, HUD icons)
     if exclude_points:
@@ -746,6 +782,8 @@ def detect_shake_button(
             yy, xx = np.ogrid[y0e:y1e, x0e:x1e]
             circle = (yy - ey) ** 2 + (xx - ex) ** 2 <= r2
             mask[y0e:y1e, x0e:x1e] &= ~circle
+            if new_mask is not None:
+                new_mask[y0e:y1e, x0e:x1e] &= ~circle
 
     total_hits = int(np.count_nonzero(mask))
     if total_hits < min_blob_pixels:
@@ -754,7 +792,7 @@ def detect_shake_button(
     if total_hits > int(h * w * 0.45):
         return ShakeDetection(found=False, pixel_count=total_hits)
 
-    dark_mask = cmax <= 140
+    dark_mask = cmax <= 145
     cell = max(8, min(grid_cell, h, w))
     gh = (h + cell - 1) // cell
     gw = (w + cell - 1) // cell
@@ -766,6 +804,10 @@ def detect_shake_button(
     padded_d = np.pad(dark_mask, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=False)
     grid_white = padded_w.reshape(gh, cell, gw, cell).sum(axis=(1, 3))
     grid_dark = padded_d.reshape(gh, cell, gw, cell).sum(axis=(1, 3))
+    grid_new = None
+    if new_mask is not None:
+        padded_n = np.pad(new_mask, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=False)
+        grid_new = padded_n.reshape(gh, cell, gw, cell).sum(axis=(1, 3))
 
     cand_ys, cand_xs = np.where(grid_white >= max(6, min_blob_pixels // 3))
     if cand_ys.size == 0:
@@ -773,6 +815,7 @@ def detect_shake_button(
 
     best_score = -1.0
     best_cell: Optional[Tuple[int, int]] = None
+    best_newly = False
 
     for gy_i, gx_i in zip(cand_ys.tolist(), cand_xs.tolist()):
         ny0, ny1 = max(0, gy_i - 2), min(gh, gy_i + 3)
@@ -821,10 +864,18 @@ def detect_shake_button(
         capped_white = min(loc_white, cell_area * 5.0)
         text_bonus = 3.0 if (0.02 <= interior_dark_frac <= 0.45) else (1.4 if (0.01 <= loc_dark / loc_area <= 0.45) else 0.8)
         shape_bonus = 1.35 if (0.65 <= aspect <= 4.5 and fill_density >= 0.35) else 1.0
-        score = capped_white * text_bonus * shape_bonus
+        is_newly = False
+        motion_bonus = 1.0
+        if grid_new is not None:
+            loc_new = float(np.sum(grid_new[ly0:ly1, lx0:lx1]))
+            if loc_new >= max(10.0, loc_white * 0.35):
+                motion_bonus = 2.6
+                is_newly = True
+        score = capped_white * text_bonus * shape_bonus * motion_bonus
         if score > best_score:
             best_score = score
             best_cell = (gy_i, gx_i)
+            best_newly = is_newly
 
     if best_cell is None:
         return ShakeDetection(found=False, pixel_count=total_hits)
@@ -846,7 +897,13 @@ def detect_shake_button(
     cy = 0.5 * (float(ys.min() + ys.max()) * 0.5 + float(np.mean(ys)))
     rel_x = int(round(x0 + cx))
     rel_y = int(round(y0 + cy))
-    return ShakeDetection(found=True, rel_x=rel_x, rel_y=rel_y, pixel_count=local_count)
+    return ShakeDetection(
+        found=True,
+        rel_x=rel_x,
+        rel_y=rel_y,
+        pixel_count=local_count,
+        newly_appeared=best_newly,
+    )
 
 
 def detect_cast_fill(frame_bgr: np.ndarray, fill_color: ColorSpec) -> Optional[float]:
