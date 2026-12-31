@@ -260,6 +260,52 @@ class VisionColors:
     )
 
 
+SPECIAL_ROD_MODES: tuple[str, ...] = (
+    "Auto",
+    "Lullaby",
+    "Castbound / Oath",
+    "Tranquility",
+    "Black Fairy",
+    "Record Breaker",
+    "Oppressor",
+    "Noiseform",
+    "Pinion / Nevermoor",
+    "Remembrance",
+    "D.R.E.D.",
+    "Stellarwave",
+    "MiguRod",
+    "Dreambreaker",
+    "Charge / Active",
+    "Silly Fun Happy",
+)
+
+RHYTHM_KEY_PRESETS: dict[str, str] = {
+    "D F J K (Default)": "d,f,j,k",
+    "A S D F": "a,s,d,f",
+    "Q W O P": "q,w,o,p",
+    "Z X , .": "z,x,,,.",
+    "Arrow Keys": "left,down,up,right",
+}
+
+
+@dataclass
+class SpecialRodParams:
+    """Configuration for Fisch special rod minigames (100% external screen-vision + SendInput)."""
+
+    rod_mode: str = "Auto"  # One of SPECIAL_ROD_MODES
+    special_action_key: str = "shift"  # "shift", "f", "ctrl", "alt", "space", or "right_click"
+    auto_invert_detect: bool = True  # Auto-detect Dreambreaker & inverted-input phases
+    auto_rhythm_detect: bool = True  # Auto-detect Tranquility Rod 4-lane rhythm game in Auto mode
+    auto_qte_assist: bool = True  # Auto-hit center-timing QTEs (Black Fairy / MiguRod) in Auto mode
+    lullaby_strict_zero_miss: bool = True  # Never initiate M1 press off-beat on Lullaby Metronome
+    lullaby_auto_tap_beats: bool = True  # Tap fresh metronome beats for buff & progress gain
+    rhythm_keys: str = "d,f,j,k"  # 4-lane keyboard bindings left -> right
+    rhythm_upscroll: bool = False  # False = Downscroll (default), True = Upscroll
+    rhythm_lead_ms: int = 38  # Lead time before receptor center for 4-lane rhythm taps
+    charge_release_interval_ms: int = 1650  # Release pulse interval for Maelstrom / Lemonade
+    active_ability_interval_ms: int = 2400  # Ability trigger cadence for xorcist / Dutchman's Rod
+
+
 @dataclass
 class MacroConfig:
     """Top-level macro configuration saved to config.json."""
@@ -280,11 +326,15 @@ class MacroConfig:
     cast_roi: RelativeROI = field(
         default_factory=lambda: RelativeROI(x=0.530, y=0.350, w=0.050, h=0.300)
     )
+    rhythm_roi: RelativeROI = field(
+        default_factory=lambda: RelativeROI(x=0.280, y=0.100, w=0.440, h=0.780)
+    )
 
     colors: VisionColors = field(default_factory=VisionColors)
     pd: PDParams = field(default_factory=PDParams)
     cast: CastParams = field(default_factory=CastParams)
     shake: ShakeParams = field(default_factory=ShakeParams)
+    special_rods: SpecialRodParams = field(default_factory=SpecialRodParams)
     utilities: UtilityParams = field(default_factory=UtilityParams)
     webhook: WebhookParams = field(default_factory=WebhookParams)
     overlay: OverlayParams = field(default_factory=OverlayParams)
@@ -354,6 +404,10 @@ class MacroConfig:
         ):
             shake_roi = defaults.shake_roi
 
+        special_rods = _sub(SpecialRodParams, "special_rods", defaults.special_rods)
+        if special_rods.rod_mode not in SPECIAL_ROD_MODES:
+            special_rods.rod_mode = "Auto"
+
         return cls(
             active_profile=str(data.get("active_profile", defaults.active_profile)),
             tracking_style=str(data.get("tracking_style", defaults.tracking_style)),
@@ -366,10 +420,12 @@ class MacroConfig:
             reel_roi=_roi("reel_roi", defaults.reel_roi),
             shake_roi=shake_roi,
             cast_roi=_roi("cast_roi", defaults.cast_roi),
+            rhythm_roi=_roi("rhythm_roi", defaults.rhythm_roi),
             colors=colors,
             pd=_sub(PDParams, "pd", defaults.pd),
             cast=_sub(CastParams, "cast", defaults.cast),
             shake=_sub(ShakeParams, "shake", defaults.shake),
+            special_rods=special_rods,
             utilities=_sub(UtilityParams, "utilities", defaults.utilities),
             webhook=_sub(WebhookParams, "webhook", defaults.webhook),
             overlay=_sub(OverlayParams, "overlay", defaults.overlay),

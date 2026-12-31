@@ -14,6 +14,13 @@ from .capture import Capturer
 from .config import MacroConfig, Rect
 from .controller import ControlDecision, PredictivePDController
 from .input_driver import InputDriver
+from .special_rods import (
+    RhythmHighway,
+    SpecialRodCoordinator,
+    TranquilityRhythmSolver,
+    detect_rhythm_highway,
+    parse_rhythm_keys,
+)
 from .vision import (
     BarDetection,
     detect_cast_fill,
@@ -65,6 +72,7 @@ class TelemetrySnapshot:
     shake_clicks: int = 0
     shake_blocked: int = 0
     shake_method: str = ""
+    special_status: str = ""
 
 
 class MacroEngine:
@@ -104,6 +112,9 @@ class MacroEngine:
         self._fps: float = 0.0
         self._last_event: str = "Ready"
         self._detected_rod: str = ""
+        self._special_status: str = ""
+        self._next_reel_is_rhythm: bool = False
+        self._seed_rhythm_highway: Optional[RhythmHighway] = None
         self._reel_durations: deque[float] = deque(maxlen=24)
 
         self._last_afk_at: float = 0.0
@@ -160,6 +171,9 @@ class MacroEngine:
             self._shake_clicks = 0
             self._shake_blocked = 0
             self._shake_method = ""
+            self._special_status = ""
+            self._next_reel_is_rhythm = False
+            self._seed_rhythm_highway = None
             self._reel_durations.clear()
             self._controller.reset()
             self._set_state(MacroState.SETUP, "Macro started")
@@ -189,6 +203,9 @@ class MacroEngine:
             self._shake_clicks = 0
             self._shake_blocked = 0
             self._shake_method = ""
+            self._special_status = ""
+            self._next_reel_is_rhythm = False
+            self._seed_rhythm_highway = None
             self._set_state(MacroState.IDLE, "Macro stopped")
 
         if was_running and self._config.webhook.notify_on_start_stop:
@@ -273,6 +290,7 @@ class MacroEngine:
                 shake_clicks=self._shake_clicks,
                 shake_blocked=self._shake_blocked,
                 shake_method=self._shake_method,
+                special_status=self._special_status,
             )
 
     def _log(self, msg: str) -> None:
@@ -415,6 +433,16 @@ class MacroEngine:
             self._input.tap_key(cleaned)
         except Exception as exc:
             self._log(f"Skipped unsupported key '{cleaned}': {exc}")
+
+    def _fire_special_action(self, key_name: str) -> None:
+        """Fire Fisch's Special Action Keybind (Shift / F / Ctrl / Alt / Space / Right Click)."""
+        cleaned = (key_name or "shift").strip().lower()
+        if not cleaned:
+            cleaned = "shift"
+        try:
+            self._input.tap_key(cleaned, hold_s=0.024)
+        except Exception as exc:
+            self._log(f"Skipped unsupported special action '{cleaned}': {exc}")
 
     def _rel_click(self, win_rect: Rect, rx: float, ry: float) -> None:
         abs_x = int(round(win_rect.left + max(0.0, min(1.0, rx)) * win_rect.width))
@@ -678,13 +706,16 @@ class MacroEngine:
                 self._state = MacroState.IDLE
 
     def _stage_wait_for_bar(self, win_rect: Rect) -> bool:
-        """Passive watcher for 'Reel only' mode: waits for manual cast/shake until minigame bar appears."""
+        """Passive watcher for 'Reel only' mode: waits for manual cast/shake until minigame appears."""
         cfg = self._config
         reel_rect = cfg.reel_roi.to_rect(win_rect)
+        rhythm_rect = cfg.rhythm_roi.to_rect(win_rect)
         with self._lock:
             self._set_state(MacroState.SHAKING, "Reel-only mode: waiting for minigame bar")
 
         confirm_count = 0
+        rhythm_confirm = 0
+        probe_tick = 0
         need_confirm = max(1, cfg.timing.bar_appear_confirm_frames)
 
         while not self._stop_event.is_set():
@@ -693,6 +724,11 @@ class MacroEngine:
             if self._config.session_mode != "Reel only":
                 return False
 
+            rod_mode = self._config.special_rods.rod_mode
+            watch_rhythm = (rod_mode == "Tranquility") or (
+                rod_mode == "Auto" and self._config.special_rods.auto_rhythm_detect
+            )
+
             frame = self._capturer.grab(reel_rect)
             det = detect_minigame_bar(frame, cfg.colors)
             with self._lock:
@@ -700,13 +736,33 @@ class MacroEngine:
 
             if det.active:
                 confirm_count += 1
+                rhythm_confirm = 0
                 if confirm_count >= need_confirm:
                     with self._lock:
                         self._attempts += 1
+                        self._next_reel_is_rhythm = False
+                        self._seed_rhythm_highway = None
                     self._log("Minigame bar detected (manual cast) — engaging PD tracker")
                     return True
             else:
                 confirm_count = 0
+                if watch_rhythm and (rod_mode == "Tranquility" or (probe_tick % 2 == 0)):
+                    r_frame = self._capturer.grab(rhythm_rect)
+                    hw = detect_rhythm_highway(
+                        r_frame, upscroll=self._config.special_rods.rhythm_upscroll
+                    )
+                    if hw.active:
+                        rhythm_confirm += 1
+                        if rhythm_confirm >= need_confirm:
+                            with self._lock:
+                                self._attempts += 1
+                                self._next_reel_is_rhythm = True
+                                self._seed_rhythm_highway = hw
+                            self._log("Tranquility 4-lane rhythm detected — engaging 4K solver")
+                            return True
+                    else:
+                        rhythm_confirm = 0
+            probe_tick += 1
             time.sleep(0.015)
 
         return False
@@ -757,6 +813,7 @@ class MacroEngine:
         cfg = self._config
         reel_rect = cfg.reel_roi.to_rect(win_rect)
         shake_rect = cfg.shake_roi.to_rect(win_rect)
+        rhythm_rect = cfg.rhythm_roi.to_rect(win_rect)
 
         mode = cfg.shake.mode.strip().lower()
         nav_only = mode == "navigation"
@@ -780,6 +837,8 @@ class MacroEngine:
         pending_retries = 0
         prev_shake_frame = None
         confirm_count = 0
+        rhythm_confirm = 0
+        probe_tick = 0
         need_confirm = max(1, cfg.timing.bar_appear_confirm_frames)
 
         # Fast first-cast check: if user forgot to equip their rod before pressing F3,
@@ -844,6 +903,11 @@ class MacroEngine:
                 if not self._check_focus_and_pause():
                     return False
 
+                rod_mode = self._config.special_rods.rod_mode
+                watch_rhythm = (rod_mode == "Tranquility") or (
+                    rod_mode == "Auto" and self._config.special_rods.auto_rhythm_detect
+                )
+
                 reel_frame = self._capturer.grab(reel_rect)
                 det = detect_minigame_bar(reel_frame, cfg.colors)
                 with self._lock:
@@ -851,13 +915,36 @@ class MacroEngine:
 
                 if det.active:
                     confirm_count += 1
+                    rhythm_confirm = 0
                     if confirm_count >= need_confirm:
+                        with self._lock:
+                            self._next_reel_is_rhythm = False
+                            self._seed_rhythm_highway = None
                         self._log("Bite detected — entering adaptive PD reel tracker")
                         return True
                     time.sleep(0.01)
                     continue
                 else:
                     confirm_count = 0
+
+                if watch_rhythm and (rod_mode == "Tranquility" or (probe_tick % 2 == 0)):
+                    r_frame = self._capturer.grab(rhythm_rect)
+                    hw = detect_rhythm_highway(
+                        r_frame, upscroll=self._config.special_rods.rhythm_upscroll
+                    )
+                    if hw.active:
+                        rhythm_confirm += 1
+                        if rhythm_confirm >= need_confirm:
+                            with self._lock:
+                                self._next_reel_is_rhythm = True
+                                self._seed_rhythm_highway = hw
+                            self._log("Tranquility 4-lane rhythm highway detected — engaging 4K solver")
+                            return True
+                        time.sleep(0.01)
+                        continue
+                    else:
+                        rhythm_confirm = 0
+                probe_tick += 1
 
                 now = time.monotonic()
                 if nav_only:
@@ -976,10 +1063,102 @@ class MacroEngine:
             with self._lock:
                 self._shake_method = ""
 
+    def _stage_reel_rhythm(self, win_rect: Rect) -> bool:
+        """Dedicated 120-200Hz 4-lane vertical rhythm stage for Tranquility Rod."""
+        cfg = self._config
+        rhythm_rect = cfg.rhythm_roi.to_rect(win_rect)
+        keys = parse_rhythm_keys(cfg.special_rods.rhythm_keys)
+        solver = TranquilityRhythmSolver(
+            upscroll=cfg.special_rods.rhythm_upscroll,
+            lead_ms=cfg.special_rods.rhythm_lead_ms,
+        )
+        with self._lock:
+            solver.reset(self._seed_rhythm_highway)
+            key_label = " ".join(k.upper() for k in keys)
+            self._detected_rod = f"Tranquility 4K ({key_label})"
+            self._special_status = "Tranquility 4K · 0 hits"
+            self._set_state(MacroState.REELING, f"Tranquility 4-lane rhythm active ({key_label})")
+
+        target_dt = 1.0 / max(60, cfg.timing.reel_fps)
+        start = time.monotonic()
+        prev_time = start
+        last_seen = start
+        prev_down = [False, False, False, False]
+        frames = 0
+        fps_window_start = start
+
+        try:
+            while time.monotonic() - start < cfg.timing.reel_timeout_s:
+                if not self._check_focus_and_pause():
+                    return False
+
+                loop_start = time.monotonic()
+                dt = loop_start - prev_time
+                prev_time = loop_start
+
+                frame = self._capturer.grab(rhythm_rect)
+                step = solver.step(frame, dt)
+
+                if step.active:
+                    last_seen = loop_start
+                    for i in range(4):
+                        want = step.desired_down[i]
+                        if want != prev_down[i]:
+                            self._input.set_key(keys[i], want)
+                            prev_down[i] = want
+                    with self._lock:
+                        self._special_status = step.status_badge
+                else:
+                    for i in range(4):
+                        if prev_down[i]:
+                            self._input.set_key(keys[i], False)
+                            prev_down[i] = False
+                    lost_ms = (loop_start - last_seen) * 1000.0
+                    if lost_ms >= cfg.timing.bar_lost_timeout_ms:
+                        self._log(f"Tranquility rhythm completed ({solver.notes_hit} notes hit)")
+                        return True
+
+                frames += 1
+                elapsed_fps = loop_start - fps_window_start
+                if elapsed_fps >= 0.4:
+                    with self._lock:
+                        self._fps = frames / elapsed_fps
+                    frames = 0
+                    fps_window_start = loop_start
+
+                spent = time.monotonic() - loop_start
+                sleep_s = target_dt - spent
+                if sleep_s > 0.0005:
+                    time.sleep(sleep_s)
+
+            with self._lock:
+                self._timeouts += 1
+                self._lost += 1
+            self._log("Tranquility rhythm timeout reached")
+            self._handle_timeout_recovery()
+            return False
+        finally:
+            self._input.release_all()
+            with self._lock:
+                self._next_reel_is_rhythm = False
+                self._seed_rhythm_highway = None
+                self._special_status = ""
+
     def _stage_reel(self, win_rect: Rect) -> bool:
+        if self._next_reel_is_rhythm:
+            return self._stage_reel_rhythm(win_rect)
+
         cfg = self._config
         reel_rect = cfg.reel_roi.to_rect(win_rect)
         self._controller.reset()
+
+        rod_mode = cfg.special_rods.rod_mode
+        is_silly = rod_mode == "Silly Fun Happy"
+        perfect_catch = rod_mode == "Castbound / Oath"
+        allow_auto_invert = (cfg.special_rods.auto_invert_detect or rod_mode == "Dreambreaker") and (
+            rod_mode != "Lullaby"
+        )
+        coord = SpecialRodCoordinator(cfg.special_rods, win_rect, reel_rect)
 
         # Seed initial temporal lock from bite-confirmation frame when geometry matches
         locked_band: Optional[Tuple[int, int]] = None
@@ -992,7 +1171,8 @@ class MacroEngine:
             seed = self._last_detection
             if seed is not None and seed.active:
                 if (
-                    seed.band_rows is not None
+                    not is_silly
+                    and seed.band_rows is not None
                     and 0 <= seed.band_rows[0] < seed.band_rows[1] < reel_rect.height
                 ):
                     locked_band = seed.band_rows
@@ -1011,13 +1191,18 @@ class MacroEngine:
                     prev_track_bounds = (seed.track_left, seed.track_right)
                 if seed.bar_style:
                     locked_style = seed.bar_style
-            self._set_state(MacroState.REELING, "Reeling minigame active")
+            self._special_status = "" if rod_mode == "Auto" else rod_mode
+            self._set_state(
+                MacroState.REELING,
+                "Reeling minigame active" if rod_mode == "Auto" else f"Reeling ({rod_mode} mode)",
+            )
 
         target_dt = 1.0 / max(20, cfg.timing.reel_fps)
         start = time.monotonic()
         prev_time = start
         last_seen_bar = start
         last_eff_track_w = float(reel_rect.width)
+        last_auto_inv = False
         frames = 0
         fps_window_start = start
 
@@ -1034,23 +1219,23 @@ class MacroEngine:
                 det = detect_minigame_bar(
                     frame,
                     cfg.colors,
-                    locked_band=locked_band,
+                    locked_band=None if is_silly else locked_band,
                     prev_fish_x=prev_fish_x,
                     prev_bar_center=prev_bar_center,
                     prev_bar_width=prev_bar_width,
-                    prev_track_bounds=prev_track_bounds,
-                    locked_style=locked_style,
+                    prev_track_bounds=None if is_silly else prev_track_bounds,
+                    locked_style=None if is_silly else locked_style,
                 )
 
                 if det.active:
                     last_seen_bar = loop_start
-                    if det.band_rows is not None:
+                    if det.band_rows is not None and not is_silly:
                         locked_band = det.band_rows
                     if det.fish_x is not None:
                         prev_fish_x = det.fish_x
                     if det.bar_center is not None:
                         prev_bar_center = det.bar_center
-                    if det.bar_width > 6.0:
+                    if det.bar_width > 4.0:
                         if prev_bar_width is None or (
                             (loop_start - start) < 0.8 and det.bar_width >= prev_bar_width * 1.45
                         ):
@@ -1063,12 +1248,21 @@ class MacroEngine:
                     if det.bar_style:
                         locked_style = det.bar_style
 
+                    upper_bgr = None
+                    upper_rect = None
+                    if coord.needs_upper_capture():
+                        upper_rect = coord.compute_upper_rect(det.band_rows)
+                        upper_bgr = self._capturer.grab(upper_rect)
+
+                    pre = coord.pre_control(frame, upper_bgr, upper_rect, det, dt)
+                    eff_fish_abs = pre.target_fish_x if pre.target_fish_x is not None else det.fish_x
+
                     if det.track_left is not None and det.track_width > 20.0:
-                        adj_fish = (det.fish_x - det.track_left) if det.fish_x is not None else None
+                        adj_fish = (eff_fish_abs - det.track_left) if eff_fish_abs is not None else None
                         adj_bar = (det.bar_center - det.track_left) if det.bar_center is not None else None
                         eff_track_w = det.track_width
                     else:
-                        adj_fish = det.fish_x
+                        adj_fish = eff_fish_abs
                         adj_bar = det.bar_center
                         eff_track_w = float(reel_rect.width)
                     last_eff_track_w = eff_track_w
@@ -1079,17 +1273,51 @@ class MacroEngine:
                         roi_width=eff_track_w,
                         dt=dt,
                         bar_width=det.bar_width,
+                        auto_invert_detect=allow_auto_invert,
+                        perfect_catch_mode=perfect_catch,
                     )
-                    self._input.set_mouse_left(decision.hold_left_mouse)
+
+                    post = coord.post_control(
+                        pd_want_hold=decision.hold_left_mouse,
+                        currently_holding=self._input.mouse_is_down,
+                        error_px=decision.error_px,
+                        bar_width=det.bar_width,
+                        dt=dt,
+                        auto_inverted=decision.auto_inverted,
+                    )
+                    if post.overridden:
+                        self._controller.notify_actual_hold(post.hold_left_mouse)
+                    self._input.set_mouse_left(post.hold_left_mouse)
+
+                    if pre.fire_special_key:
+                        self._fire_special_action(cfg.special_rods.special_action_key)
+                    if pre.click_screen_pos is not None:
+                        self._input.quick_click_at(
+                            pre.click_screen_pos[0], pre.click_screen_pos[1], restore_cursor=True
+                        )
+
+                    badge = post.status_badge or pre.status_badge
                     logged_rod = False
                     with self._lock:
                         self._last_detection = det
                         self._last_decision = decision
+                        self._special_status = badge
                         if decision.detected_rod_label and decision.detected_rod_label != self._detected_rod:
                             self._detected_rod = decision.detected_rod_label
                             logged_rod = True
                     if logged_rod:
                         self._log(f"Detected rod physics: {decision.detected_rod_label}")
+                    if decision.auto_inverted != last_auto_inv:
+                        last_auto_inv = decision.auto_inverted
+                        self._log(
+                            "Inverted controls detected — auto-flipped M1!"
+                            if last_auto_inv
+                            else "Controls returned to normal polarity"
+                        )
+                    if pre.log_event:
+                        self._log(pre.log_event)
+                    if post.log_event:
+                        self._log(post.log_event)
                 else:
                     with self._lock:
                         self._last_detection = det
@@ -1099,13 +1327,15 @@ class MacroEngine:
                         return True
                     # Bridge transient VFX flashes (lasers/slashes/QTE) with controller occlusion coasting
                     coast_limit = min(float(cfg.pd.occlusion_hold_ms), cfg.timing.bar_lost_timeout_ms * 0.75)
-                    if lost_ms < coast_limit and prev_bar_center is not None:
+                    if lost_ms < coast_limit and prev_bar_center is not None and rod_mode != "Lullaby":
                         decision = self._controller.update(
                             fish_x=None,
                             bar_x=None,
                             roi_width=last_eff_track_w,
                             dt=dt,
                             bar_width=prev_bar_width or 0.0,
+                            auto_invert_detect=False,
+                            perfect_catch_mode=perfect_catch,
                         )
                         self._input.set_mouse_left(decision.hold_left_mouse)
                         with self._lock:
@@ -1134,4 +1364,6 @@ class MacroEngine:
             self._handle_timeout_recovery()
             return False
         finally:
-            self._input.mouse_up()
+            self._input.release_all()
+            with self._lock:
+                self._special_status = ""

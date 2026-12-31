@@ -22,7 +22,15 @@ except Exception:
 
 from .. import __version__
 from ..capture import Capturer
-from ..config import ColorSpec, MacroConfig, Rect, RelativeROI, save_config
+from ..config import (
+    RHYTHM_KEY_PRESETS,
+    SPECIAL_ROD_MODES,
+    ColorSpec,
+    MacroConfig,
+    Rect,
+    RelativeROI,
+    save_config,
+)
 from ..engine import MacroEngine, MacroState, TelemetrySnapshot
 from ..hotkeys import GlobalHotkeyManager
 from ..input_driver import InputDriver
@@ -593,7 +601,24 @@ class MacroApp:
 
         self._hairline(setup_card)
 
-        # Row 2: Casting
+        # Row 2: Special Rod Minigame selector (all 292 rods + dedicated special minigame solvers)
+        self._rod_mode_var = tk.StringVar(
+            value=self.config.special_rods.rod_mode
+            if self.config.special_rods.rod_mode in SPECIAL_ROD_MODES
+            else "Auto"
+        )
+        self._rod_mode_sub_var = tk.StringVar(value=self._describe_rod_mode(self._rod_mode_var.get()))
+        self._setup_dropdown_row(
+            setup_card,
+            "Rod minigame",
+            self._rod_mode_sub_var,
+            list(SPECIAL_ROD_MODES),
+            self._rod_mode_var,
+            self._on_session_quick_change,
+        )
+        self._hairline(setup_card)
+
+        # Row 3: Casting
         self._cast_mode_var = tk.StringVar(
             value="Visual Perfect" if self.config.cast.use_visual_meter else "Timed"
         )
@@ -607,7 +632,7 @@ class MacroApp:
         )
         self._hairline(setup_card)
 
-        # Row 3: Shake mode
+        # Row 4: Shake mode
         if self.config.shake.mode == "auto":
             shake_initial = "Auto"
         elif self.config.shake.mode == "click":
@@ -630,7 +655,7 @@ class MacroApp:
         )
         self._hairline(setup_card)
 
-        # Row 4: Rod slot
+        # Row 5: Rod slot
         self._rod_slot_var = tk.StringVar(value=self.config.utilities.rod_slot_key or "1")
         self._setup_dropdown_row(
             setup_card,
@@ -642,7 +667,7 @@ class MacroApp:
         )
         self._hairline(setup_card)
 
-        # Row 5: Mode
+        # Row 6: Mode
         self._session_mode_var = tk.StringVar(value=self.config.session_mode)
         self._setup_dropdown_row(
             setup_card,
@@ -728,6 +753,27 @@ class MacroApp:
             "Normal": "UI Nav keyboard (135ms safe)",
         }.get(label, "Vision click + UI Nav backup")
 
+    @staticmethod
+    def _describe_rod_mode(mode: str) -> str:
+        return {
+            "Auto": "All rods · auto 4K rhythm, invert & QTE",
+            "Lullaby": "Zero-miss metronome M1 beat gate",
+            "Castbound / Oath": "Perfect-Catch lock · shrinking bar",
+            "Tranquility": "4-lane vertical rhythm (chords & holds)",
+            "Black Fairy": "Guitar bar + Soul Judgement QTE",
+            "Record Breaker": "Spinning vinyl radial notch QTE",
+            "Oppressor": "Projectile parry + bounce intercept",
+            "Noiseform": "3-zone warning-flash beam intercept",
+            "Pinion / Nevermoor": "Catch falling notes, icicles & harpoons",
+            "Remembrance": "Track white fish & dodge dark fish",
+            "D.R.E.D.": "Dual entangled fish midpoint lock",
+            "Stellarwave": "Zodiac wheel icon match & quick-click",
+            "MiguRod": "Dodge '!' slashes + counter QTE",
+            "Dreambreaker": "Auto-invert controls at 40% phase",
+            "Charge / Active": "Charge-release & Special Action cadence",
+            "Silly Fun Happy": "Unlocked full-ROI bossfight bar",
+        }.get(mode, "All rods · auto 4K rhythm, invert & QTE")
+
     def _setup_dropdown_row(
         self,
         parent: tk.Misc,
@@ -738,7 +784,7 @@ class MacroApp:
         command: Callable[[str], None],
     ) -> None:
         row = tk.Frame(parent, bg=BG_CARD)
-        row.pack(fill="x", padx=18, pady=8)
+        row.pack(fill="x", padx=18, pady=5)
         left = tk.Frame(row, bg=BG_CARD)
         left.pack(side="left", fill="x", expand=True)
         tk.Label(left, text=title, bg=BG_CARD, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
@@ -1607,6 +1653,74 @@ class MacroApp:
         self._switch(sw_grid, "Invert reel direction", self._invert_dir_var, command=self._save_config_quiet).grid(row=1, column=0, sticky="w", pady=3)
         self._switch(sw_grid, "Top-left corner panic stop", self._corner_fail_var, command=self._save_config_quiet).grid(row=1, column=1, sticky="w", pady=3)
 
+        # Card 1B: Special Rod Minigames (Lullaby, Tranquility 4K, Black Fairy, Dreambreaker, Record Breaker, etc.)
+        sr = self.config.special_rods
+        sr_card = self._card(page)
+        sr_card.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            sr_card,
+            text="SPECIAL ROD MINIGAMES",
+            bg=BG_CARD,
+            fg=TEXT_DIM,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w", padx=16, pady=(11, 6))
+
+        sr_row1 = tk.Frame(sr_card, bg=BG_CARD)
+        sr_row1.pack(fill="x", padx=16, pady=(2, 8))
+
+        self._special_key_labels = {
+            "shift": "Shift",
+            "f": "F",
+            "ctrl": "Ctrl",
+            "alt": "Alt",
+            "space": "Space",
+            "right_click": "Right Click",
+        }
+        self._special_key_by_label = {v: k for k, v in self._special_key_labels.items()}
+        init_skey_lbl = self._special_key_labels.get(sr.special_action_key.strip().lower(), "Shift")
+        self._special_key_var = tk.StringVar(value=init_skey_lbl)
+        tk.Label(sr_row1, text="Special Action key:", bg=BG_CARD, fg=TEXT_SUB, font=("Segoe UI", 9)).pack(side="left")
+        self._dropdown(
+            sr_row1,
+            list(self._special_key_labels.values()),
+            self._special_key_var,
+            command=lambda _v: self._save_config_quiet(),
+            width=120,
+        ).pack(side="left", padx=(8, 20))
+
+        init_rhythm_lbl = next(
+            (lbl for lbl, spec in RHYTHM_KEY_PRESETS.items() if spec == sr.rhythm_keys),
+            "D F J K (Default)",
+        )
+        self._rhythm_keys_var = tk.StringVar(value=init_rhythm_lbl)
+        tk.Label(sr_row1, text="Tranquility 4K keys:", bg=BG_CARD, fg=TEXT_SUB, font=("Segoe UI", 9)).pack(side="left")
+        self._dropdown(
+            sr_row1,
+            list(RHYTHM_KEY_PRESETS.keys()),
+            self._rhythm_keys_var,
+            command=lambda _v: self._save_config_quiet(),
+            width=165,
+        ).pack(side="left", padx=(8, 0))
+
+        tk.Frame(sr_card, height=1, bg=DIVIDER).pack(fill="x", padx=16, pady=(2, 8))
+
+        sr_grid = tk.Frame(sr_card, bg=BG_CARD)
+        sr_grid.pack(fill="x", padx=16, pady=(0, 11))
+        sr_grid.grid_columnconfigure((0, 1), weight=1, uniform="srsw")
+        self._sr_auto_invert_var = tk.BooleanVar(value=sr.auto_invert_detect)
+        self._sr_auto_rhythm_var = tk.BooleanVar(value=sr.auto_rhythm_detect)
+        self._sr_auto_qte_var = tk.BooleanVar(value=sr.auto_qte_assist)
+        self._sr_lullaby_strict_var = tk.BooleanVar(value=sr.lullaby_strict_zero_miss)
+        self._sr_lullaby_tap_var = tk.BooleanVar(value=sr.lullaby_auto_tap_beats)
+        self._sr_upscroll_var = tk.BooleanVar(value=sr.rhythm_upscroll)
+
+        self._switch(sr_grid, "Auto-invert (Dreambreaker)", self._sr_auto_invert_var, command=self._save_config_quiet).grid(row=0, column=0, sticky="w", pady=3)
+        self._switch(sr_grid, "Auto 4K rhythm (Tranquility)", self._sr_auto_rhythm_var, command=self._save_config_quiet).grid(row=0, column=1, sticky="w", pady=3)
+        self._switch(sr_grid, "Auto center-QTE assist", self._sr_auto_qte_var, command=self._save_config_quiet).grid(row=1, column=0, sticky="w", pady=3)
+        self._switch(sr_grid, "Tranquility Upscroll mode", self._sr_upscroll_var, command=self._save_config_quiet).grid(row=1, column=1, sticky="w", pady=3)
+        self._switch(sr_grid, "Lullaby strict 0-miss gate", self._sr_lullaby_strict_var, command=self._save_config_quiet).grid(row=2, column=0, sticky="w", pady=3)
+        self._switch(sr_grid, "Lullaby auto-tap fresh beats", self._sr_lullaby_tap_var, command=self._save_config_quiet).grid(row=2, column=1, sticky="w", pady=3)
+
         # Card 2: Discord Webhook + Target Window
         wh_card = self._card(page)
         wh_card.pack(fill="x", pady=(0, 10))
@@ -1792,6 +1906,11 @@ class MacroApp:
         self._apply_and_save()
 
     def _on_session_quick_change(self, _val: str) -> None:
+        if hasattr(self, "_rod_mode_var"):
+            rm = self._rod_mode_var.get()
+            self.config.special_rods.rod_mode = rm if rm in SPECIAL_ROD_MODES else "Auto"
+            if hasattr(self, "_rod_mode_sub_var"):
+                self._rod_mode_sub_var.set(self._describe_rod_mode(self.config.special_rods.rod_mode))
         self.config.cast.use_visual_meter = self._cast_mode_var.get() == "Visual Perfect"
         spd = self._shake_speed_var.get()
         if spd == "Auto":
@@ -1860,7 +1979,16 @@ class MacroApp:
         prof.apply_to(self.config)
         self._active_prof_var.set(prof.name)
         if hasattr(self, "_active_prof_tag_var"):
-            self._active_prof_tag_var.set(prof.pd.tracking_method.upper())
+            tag = (
+                self.config.special_rods.rod_mode.upper()
+                if self.config.special_rods.rod_mode != "Auto"
+                else prof.pd.tracking_method.upper()
+            )
+            self._active_prof_tag_var.set(tag[:10])
+        if hasattr(self, "_rod_mode_var"):
+            self._rod_mode_var.set(self.config.special_rods.rod_mode)
+            if hasattr(self, "_rod_mode_sub_var"):
+                self._rod_mode_sub_var.set(self._describe_rod_mode(self.config.special_rods.rod_mode))
         self._tracking_style_var.set(prof.pd.tracking_method)
         self._cast_mode_var.set("Visual Perfect" if prof.cast.use_visual_meter else "Timed")
         if prof.shake.mode == "auto":
@@ -2352,6 +2480,24 @@ class MacroApp:
             self.config.updates.auto_check_on_startup = bool(self._upd_auto_check_var.get())
             self.config.updates.auto_install = bool(self._upd_auto_install_var.get())
 
+        sr = self.config.special_rods
+        if hasattr(self, "_rod_mode_var"):
+            rm = self._rod_mode_var.get()
+            sr.rod_mode = rm if rm in SPECIAL_ROD_MODES else "Auto"
+        if hasattr(self, "_special_key_var"):
+            sr.special_action_key = self._special_key_by_label.get(
+                self._special_key_var.get(), "shift"
+            )
+        if hasattr(self, "_rhythm_keys_var"):
+            sr.rhythm_keys = RHYTHM_KEY_PRESETS.get(self._rhythm_keys_var.get(), "d,f,j,k")
+        if hasattr(self, "_sr_auto_invert_var"):
+            sr.auto_invert_detect = bool(self._sr_auto_invert_var.get())
+            sr.auto_rhythm_detect = bool(self._sr_auto_rhythm_var.get())
+            sr.auto_qte_assist = bool(self._sr_auto_qte_var.get())
+            sr.lullaby_strict_zero_miss = bool(self._sr_lullaby_strict_var.get())
+            sr.lullaby_auto_tap_beats = bool(self._sr_lullaby_tap_var.get())
+            sr.rhythm_upscroll = bool(self._sr_upscroll_var.get())
+
         self.engine.update_config(self.config)
 
     def _apply_and_save(self) -> None:
@@ -2629,11 +2775,16 @@ class MacroApp:
         else:
             self._active_prof_var.set(self.config.active_profile)
         if hasattr(self, "_active_prof_tag_var"):
-            eff = (
-                snap.decision.effective_method.upper()
-                if (self.config.pd.tracking_method.lower() == "auto" and snap.decision and snap.decision.effective_method)
-                else self.config.pd.tracking_method.upper()
-            )
+            if self.config.special_rods.rod_mode != "Auto":
+                eff = self.config.special_rods.rod_mode.upper()[:10]
+            elif (
+                self.config.pd.tracking_method.lower() == "auto"
+                and snap.decision
+                and snap.decision.effective_method
+            ):
+                eff = snap.decision.effective_method.upper()
+            else:
+                eff = self.config.pd.tracking_method.upper()
             self._active_prof_tag_var.set(eff)
         if snap.state == MacroState.SHAKING:
             m_tag = snap.shake_method or "Vision"
@@ -2641,6 +2792,8 @@ class MacroApp:
                 f"Shake: {snap.shake_clicks} hits · {m_tag}"
                 + (f" · {snap.shake_blocked} skip" if snap.shake_blocked > 0 else "")
             )
+        elif snap.state == MacroState.REELING and snap.special_status:
+            self._sess_live_bar_var.set(f"{snap.special_status[:26]} · {snap.fps:0.0f} FPS")
         else:
             self._sess_live_bar_var.set(
                 f"Tracker: {state_pretty} · {snap.fps:0.0f} FPS" + (" · M1" if snap.mouse_down else "")

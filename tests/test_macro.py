@@ -22,7 +22,7 @@ from fisch_macro.config import (
 from fisch_macro.controller import PredictivePDController
 from fisch_macro.engine import MacroEngine, MacroState
 from fisch_macro.input_driver import MockInputDriver
-from fisch_macro.vision import detect_cast_fill, detect_minigame_bar, detect_shake_button
+from fisch_macro.vision import BarDetection, detect_cast_fill, detect_minigame_bar, detect_shake_button
 
 
 def make_minigame_frame(
@@ -1954,8 +1954,667 @@ class TestUniversalMultiRodV230(unittest.TestCase):
         self.assertFalse(d_end.active, f"Locked fallback teleported to unrelated HUD box: {d_end}")
 
 
+class TestSpecialRodMinigames(unittest.TestCase):
+    """Comprehensive tests for all Fisch special rod minigames (external vision + SendInput)."""
+
+    def test_parse_rhythm_keys_all_presets(self) -> None:
+        from fisch_macro.config import RHYTHM_KEY_PRESETS
+        from fisch_macro.special_rods import parse_rhythm_keys
+
+        self.assertEqual(parse_rhythm_keys(RHYTHM_KEY_PRESETS["D F J K (Default)"]), ("d", "f", "j", "k"))
+        self.assertEqual(parse_rhythm_keys(RHYTHM_KEY_PRESETS["A S D F"]), ("a", "s", "d", "f"))
+        self.assertEqual(parse_rhythm_keys(RHYTHM_KEY_PRESETS["Q W O P"]), ("q", "w", "o", "p"))
+        self.assertEqual(parse_rhythm_keys(RHYTHM_KEY_PRESETS["Z X , ."]), ("z", "x", ",", "."))
+        self.assertEqual(
+            parse_rhythm_keys(RHYTHM_KEY_PRESETS["Arrow Keys"]),
+            ("left", "down", "up", "right"),
+        )
+
+    def test_input_driver_multikey_and_right_click(self) -> None:
+        drv = MockInputDriver(focused=True)
+        drv.set_key("d", True)
+        drv.set_key("k", True)
+        self.assertEqual(drv.held_keys, {"d", "k"})
+        drv.set_mouse_right(True)
+        self.assertTrue(drv.mouse_right_is_down)
+        drv.tap_key("right_click")
+        self.assertIn("right_click", drv.tapped_keys)
+        drv.move_to(100, 120)
+        drv.quick_click_at(450, 720, restore_cursor=True)
+        self.assertIn((450, 720), drv.clicks)
+        self.assertEqual(drv.get_cursor_pos(), (100, 120))
+        drv.release_all()
+        self.assertEqual(drv.held_keys, set())
+        self.assertFalse(drv.mouse_is_down)
+        self.assertFalse(drv.mouse_right_is_down)
+
+    def test_special_rods_config_and_profiles_roundtrip(self) -> None:
+        from fisch_macro.config import SPECIAL_ROD_MODES
+        from fisch_macro.profiles import BUILTIN_PROFILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "sr_cfg.json"
+            cfg = MacroConfig()
+            cfg.special_rods.rod_mode = "Lullaby"
+            cfg.special_rods.special_action_key = "right_click"
+            cfg.special_rods.rhythm_keys = "z,x,,,."
+            cfg.special_rods.rhythm_upscroll = True
+            cfg.special_rods.lullaby_strict_zero_miss = True
+            save_config(cfg, p)
+
+            loaded = load_config(p)
+            self.assertEqual(loaded.special_rods.rod_mode, "Lullaby")
+            self.assertEqual(loaded.special_rods.special_action_key, "right_click")
+            self.assertEqual(loaded.special_rods.rhythm_keys, "z,x,,,.")
+            self.assertTrue(loaded.special_rods.rhythm_upscroll)
+
+        # Verify every special rod mode has a built-in profile & applies cleanly
+        covered_modes = set()
+        for prof in BUILTIN_PROFILES.values():
+            c = MacroConfig()
+            prof.apply_to(c)
+            self.assertIn(c.special_rods.rod_mode, SPECIAL_ROD_MODES)
+            covered_modes.add(c.special_rods.rod_mode)
+        self.assertEqual(covered_modes, set(SPECIAL_ROD_MODES))
+
+    def test_lullaby_metronome_zero_miss_closed_loop(self) -> None:
+        """
+        Simulate Lullaby Rod (55%-wide bar + swinging pendulum over 3 stationary white beat blocks)
+        at 60Hz for 4 seconds and assert ZERO off-beat rising edges (mouse_down) + multiple beats hit!
+        """
+        from fisch_macro.special_rods import LullabyBeatGate, LullabyMetronomeTracker
+
+        tracker = LullabyMetronomeTracker(lead_s=0.018)
+        gate = LullabyBeatGate(strict_zero_miss=True, auto_tap_beats=True)
+        ctrl = PredictivePDController(PDParams(tracking_method="Auto"))
+
+        w, h = 600, 110
+        beat_zones = [(175, 215), (280, 320), (385, 425)]  # 3 stationary white beat blocks
+        dt = 1.0 / 60.0
+        roi_w = 600.0
+        bar_w = 310.0  # Lullaby Rod 52% control bar
+        half_bar = bar_w * 0.5
+        bar_x = 300.0
+        bar_v = 0.0
+        fish_x = 300.0
+        holding = False
+        off_beat_clicks = 0
+        in_bar = 0
+        total_frames = 240
+
+        for step in range(total_frames):
+            t = step * dt
+            # Pendulum sweeps smoothly left <-> right across x = 135..465
+            pend_x = 300.0 + 165.0 * math.sin(2.4 * t)
+            pend_vx = 165.0 * 2.4 * math.cos(2.4 * t)
+            # Ground-truth on-beat check (matching real game tolerance at click moment)
+            true_on_beat = any((z0 - 4) <= (pend_x + pend_vx * 0.018) <= (z1 + 4) for z0, z1 in beat_zones)
+
+            # Render upper metronome frame
+            upper = np.full((h, w, 3), (28, 36, 48), dtype=np.uint8)
+            upper[46:66, 130:470] = (40, 44, 54)  # dark metronome track
+            for z0, z1 in beat_zones:
+                upper[48:64, z0:z1] = (248, 248, 250)  # bright white beat block
+            px_i = int(round(pend_x))
+            upper[36:76, max(0, px_i - 2) : min(w, px_i + 3)] = (70, 210, 255)  # golden swinging needle
+
+            metro = tracker.update(upper, dt)
+            fish_x = 300.0 + 115.0 * math.sin(1.1 * t)
+            dec = ctrl.update(
+                fish_x=fish_x,
+                bar_x=bar_x,
+                roi_width=roi_w,
+                dt=dt,
+                bar_width=bar_w,
+                auto_invert_detect=False,
+            )
+            post = gate.decide(
+                pd_want_hold=dec.hold_left_mouse,
+                currently_holding=holding,
+                metro=metro,
+                error_px=dec.error_px,
+                bar_width=bar_w,
+                dt=dt,
+            )
+            if post.overridden:
+                ctrl.notify_actual_hold(post.hold_left_mouse)
+
+            # Check for ANY rising edge off-beat after tracker warms up (step >= 5)
+            if step >= 5 and (not holding) and post.hold_left_mouse and not true_on_beat:
+                off_beat_clicks += 1
+
+            holding = post.hold_left_mouse
+            accel = 1900.0 if holding else -1850.0
+            bar_v += (accel - 3.4 * bar_v) * dt
+            bar_x = max(half_bar, min(roi_w - half_bar, bar_x + bar_v * dt))
+            if abs(fish_x - bar_x) <= half_bar:
+                in_bar += 1
+
+        self.assertEqual(off_beat_clicks, 0, f"Lullaby triggered {off_beat_clicks} off-beat misses!")
+        self.assertGreaterEqual(gate.beats_hit, 3, f"Expected >=3 beat hits, got {gate.beats_hit}")
+        self.assertGreaterEqual(in_bar / total_frames, 0.85)
+
+    def test_castbound_dynamic_shrinking_bar_perfect_catch(self) -> None:
+        """Castbound / Ruinous Oath bar shrinks from 44% -> 15% mid-catch under Perfect Catch."""
+        ctrl = PredictivePDController(PDParams(tracking_method="Auto"))
+        roi_w = 600.0
+        dt = 1.0 / 120.0
+        bar_x = 300.0
+        bar_v = 0.0
+        fish_x = 300.0
+        in_bar = 0
+        total = int(5.0 / dt)
+
+        for step in range(total):
+            t = step * dt
+            # Smoothly shrink bar width from 44% (264px) down to 15% (90px)
+            frac = min(1.0, t / 3.0)
+            bar_w = 264.0 * (1.0 - frac) + 90.0 * frac
+            half_b = bar_w * 0.5
+            target = 300.0 + 165.0 * math.sin(1.35 * t) + 55.0 * math.cos(2.7 * t)
+            diff = target - fish_x
+            fish_x = max(25.0, min(roi_w - 25.0, fish_x + max(-360.0 * dt, min(360.0 * dt, diff * 5.5 * dt))))
+
+            dec = ctrl.update(
+                fish_x=fish_x,
+                bar_x=bar_x,
+                roi_width=roi_w,
+                dt=dt,
+                bar_width=bar_w,
+                perfect_catch_mode=True,
+            )
+            accel = 2400.0 if dec.hold_left_mouse else -2350.0
+            bar_v += (accel - 3.2 * bar_v) * dt
+            bar_x = max(half_b, min(roi_w - half_b, bar_x + bar_v * dt))
+            if abs(fish_x - bar_x) <= half_b:
+                in_bar += 1
+
+        self.assertGreaterEqual(in_bar / total, 0.92, f"Castbound lock too low: {in_bar / total:.1%}")
+        self.assertLess(dec.bar_ratio, 0.18)
+        self.assertEqual(dec.effective_method, "predict")
+
+    def test_dreambreaker_closed_loop_auto_inversion(self) -> None:
+        """Dreambreaker flips control polarity at t=2.0s; verify automatic detection & recovery."""
+        ctrl = PredictivePDController(PDParams(tracking_method="Auto"))
+        roi_w = 600.0
+        bar_w = 130.0
+        half_b = bar_w * 0.5
+        dt = 1.0 / 120.0
+        bar_x = 300.0
+        bar_v = 0.0
+        fish_x = 300.0
+        total = int(6.0 / dt)
+        flip_step = int(2.0 / dt)
+        detected_step: int | None = None
+        post_flip_in_bar = 0
+        post_flip_total = 0
+
+        for step in range(total):
+            t = step * dt
+            fish_x = 300.0 + 145.0 * math.sin(1.25 * t)
+            dec = ctrl.update(
+                fish_x=fish_x,
+                bar_x=bar_x,
+                roi_width=roi_w,
+                dt=dt,
+                bar_width=bar_w,
+                auto_invert_detect=True,
+            )
+            if step < flip_step:
+                self.assertFalse(dec.auto_inverted, "False inversion before flip!")
+                game_inverted = False
+            else:
+                game_inverted = True
+                if dec.auto_inverted and detected_step is None:
+                    detected_step = step
+
+            eff_right = (not dec.hold_left_mouse) if game_inverted else dec.hold_left_mouse
+            accel = 2400.0 if eff_right else -2350.0
+            bar_v += (accel - 3.2 * bar_v) * dt
+            bar_x += bar_v * dt
+            if bar_x < half_b:
+                bar_x = half_b
+                bar_v = max(0.0, bar_v * -0.2)
+            elif bar_x > roi_w - half_b:
+                bar_x = roi_w - half_b
+                bar_v = min(0.0, bar_v * -0.2)
+
+            if step >= flip_step + int(0.35 / dt):
+                post_flip_total += 1
+                if abs(fish_x - bar_x) <= half_b:
+                    post_flip_in_bar += 1
+
+        self.assertIsNotNone(detected_step, "Failed to auto-detect Dreambreaker control inversion!")
+        detect_latency_s = (detected_step - flip_step) * dt
+        self.assertLess(detect_latency_s, 0.30, f"Inversion detection too slow: {detect_latency_s:.3f}s")
+        self.assertGreaterEqual(post_flip_in_bar / max(1, post_flip_total), 0.88)
+
+    @staticmethod
+    def _render_rhythm_frame(
+        w: int = 440,
+        h: int = 560,
+        upscroll: bool = False,
+        notes: list[tuple[int, int, int]] | None = None,  # (lane_idx, y_head, tail_len)
+    ) -> np.ndarray:
+        """Render a realistic 4-lane Tranquility Rod rhythm highway frame."""
+        frame = np.full((h, w, 3), (95, 72, 48), dtype=np.uint8)  # brighter ocean outer background
+        lane_w = 64
+        x0 = (w - 4 * lane_w) // 2
+        x1 = x0 + 4 * lane_w
+        # Dark semi-opaque vertical 4-lane highway + crisp borders/dividers
+        frame[20 : h - 20, x0:x1] = (20, 22, 28)
+        for i in range(5):
+            bx = x0 + i * lane_w
+            frame[20 : h - 20, max(0, bx - 1) : min(w, bx + 2)] = (95, 100, 120)
+
+        rec_y = 66 if upscroll else (h - 66)
+        # 4 bright rounded receptor targets
+        for i in range(4):
+            cx = x0 + i * lane_w + lane_w // 2
+            frame[rec_y - 14 : rec_y + 15, cx - 20 : cx + 21] = (210, 220, 235)
+            frame[rec_y - 9 : rec_y + 10, cx - 15 : cx + 16] = (32, 36, 46)
+
+        # Notes & optional hold tails
+        lane_colors = [(255, 220, 80), (120, 245, 160), (245, 130, 255), (90, 200, 255)]
+        for lane, ny, tlen in (notes or []):
+            cx = x0 + lane * lane_w + lane_w // 2
+            col = lane_colors[lane % 4]
+            if tlen > 0:
+                if upscroll:
+                    ty0, ty1 = max(20, ny), min(h - 20, ny + tlen)
+                else:
+                    ty0, ty1 = max(20, ny - tlen), min(h - 20, ny)
+                frame[ty0:ty1, cx - 10 : cx + 11] = tuple(int(c * 0.78) for c in col)
+            hy0 = max(20, ny - 10)
+            hy1 = min(h - 20, ny + 11)
+            if hy1 > hy0:
+                frame[hy0:hy1, cx - 18 : cx + 19] = col
+        return frame
+
+    def test_tranquility_4lane_rhythm_downscroll_and_upscroll_chords_and_holds(self) -> None:
+        from fisch_macro.special_rods import TranquilityRhythmSolver, detect_rhythm_highway
+
+        # 1. Negative test: wavy ocean has zero false detections
+        rng = np.random.default_rng(7)
+        ocean = rng.integers(35, 95, size=(560, 440, 3), dtype=np.uint8)
+        self.assertFalse(detect_rhythm_highway(ocean, upscroll=False).active)
+        self.assertFalse(detect_rhythm_highway(ocean, upscroll=True).active)
+
+        # 2. Downscroll: single note in lane 1, simultaneous chord in lanes 0+3, hold note in lane 2
+        for upscroll in (False, True):
+            solver = TranquilityRhythmSolver(upscroll=upscroll, lead_ms=35)
+            dt = 1.0 / 60.0
+            speed = 360.0  # px/s
+            chord_seen = False
+            lane1_seen = False
+            hold_frames_lane2 = 0
+
+            # Spawn notes at distinct starting positions upstream of receptor
+            # (lane, start_y, tail_len)
+            if not upscroll:
+                scripted = [
+                    (1, 220.0, 0),    # single note
+                    (0, 120.0, 0),    # chord left
+                    (3, 120.0, 0),    # chord right
+                    (2, 40.0, 130),   # long hold note
+                ]
+            else:
+                scripted = [
+                    (1, 340.0, 0),
+                    (0, 440.0, 0),
+                    (3, 440.0, 0),
+                    (2, 520.0, 130),
+                ]
+
+            for step in range(95):
+                t = step * dt
+                cur_notes = []
+                for lane, sy, tlen in scripted:
+                    ny = sy - speed * t if upscroll else sy + speed * t
+                    if -140 <= ny <= 700:
+                        cur_notes.append((lane, int(round(ny)), tlen))
+                frame = self._render_rhythm_frame(upscroll=upscroll, notes=cur_notes)
+                res = solver.step(frame, dt)
+                self.assertTrue(res.active, f"Lost highway (upscroll={upscroll}) at step {step}")
+                if res.desired_down[1]:
+                    lane1_seen = True
+                if res.desired_down[0] and res.desired_down[3]:
+                    chord_seen = True
+                if res.desired_down[2]:
+                    hold_frames_lane2 += 1
+
+            self.assertTrue(lane1_seen, f"Missed single note in lane 1 (upscroll={upscroll})")
+            self.assertTrue(chord_seen, f"Missed simultaneous 0+3 chord (upscroll={upscroll})")
+            self.assertGreaterEqual(
+                hold_frames_lane2,
+                10,
+                f"Did not sustain hold note in lane 2 (only {hold_frames_lane2} frames, upscroll={upscroll})",
+            )
+
+    def test_tranquility_engine_auto_detect_and_complete(self) -> None:
+        """MacroEngine in Auto mode auto-detects Tranquility 4K highway, plays notes, and finishes catch."""
+        cfg = MacroConfig()
+        cfg.special_rods.rod_mode = "Auto"
+        cfg.special_rods.auto_rhythm_detect = True
+        cfg.cast.hold_ms = 60
+        cfg.cast.jitter_ms = 0
+        cfg.cast.post_cast_delay_ms = 30
+        cfg.timing.bar_appear_confirm_frames = 2
+        cfg.timing.bar_lost_timeout_ms = 80
+        cfg.timing.cooldown_ms = 40
+
+        render = self._render_rhythm_frame
+
+        class RhythmCapturer:
+            def __init__(self) -> None:
+                self.phase = "shake"
+                self.t0 = time.monotonic()
+
+            def get_primary_screen_rect(self) -> Rect:
+                return Rect(0, 0, 1000, 720)
+
+            def grab(self, rect: Rect) -> np.ndarray:
+                if self.phase == "rhythm" and rect.height >= 400:
+                    elapsed = time.monotonic() - self.t0
+                    ny = int(round(120 + elapsed * 700.0))
+                    notes = [(0, ny, 0), (3, ny, 0)] if ny < rect.height else []
+                    return render(w=rect.width, h=rect.height, upscroll=False, notes=notes)
+                return np.zeros((rect.height, rect.width, 3), dtype=np.uint8)
+
+            def close(self) -> None:
+                pass
+
+        cap = RhythmCapturer()
+        drv = MockInputDriver(window_rect=Rect(0, 0, 1000, 720), focused=True)
+        engine = MacroEngine(cfg, cap, drv)
+        engine.start()
+        try:
+            deadline = time.monotonic() + 2.5
+            while engine.snapshot().state != MacroState.SHAKING and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(engine.snapshot().state, MacroState.SHAKING)
+
+            # Spawn Tranquility 4-lane rhythm highway
+            cap.t0 = time.monotonic()
+            cap.phase = "rhythm"
+            deadline = time.monotonic() + 2.5
+            while engine.snapshot().state != MacroState.REELING and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(engine.snapshot().state, MacroState.REELING)
+
+            # Let notes cross receptor (from y=120 to y=496 at 700px/s takes ~0.54s)
+            deadline = time.monotonic() + 1.4
+            while ("d" not in drv.tapped_keys or "k" not in drv.tapped_keys) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            # End rhythm minigame
+            cap.phase = "done"
+            deadline = time.monotonic() + 2.5
+            while engine.snapshot().catches < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertGreaterEqual(engine.snapshot().catches, 1)
+            self.assertIn("d", drv.tapped_keys)
+            self.assertIn("k", drv.tapped_keys)
+        finally:
+            engine.stop()
+        self.assertEqual(drv.held_keys, set())
+
+    def test_black_fairy_soul_judgement_center_qte(self) -> None:
+        from fisch_macro.special_rods import CenterTimingQTESolver
+
+        solver = CenterTimingQTESolver(lead_s=0.020)
+        w, h = 600, 140
+        dt = 1.0 / 60.0
+
+        # Static ocean frames -> 0 fires
+        ocean = np.full((h, w, 3), (32, 42, 58), dtype=np.uint8)
+        for _ in range(12):
+            fired, _ = solver.update(ocean, dt)
+            self.assertFalse(fired)
+
+        # Horizontal Soul Judgement gauge centered at x=300 (x=180..420, y=58..82)
+        fired_at_x: list[float] = []
+        for step in range(42):
+            cx = 190.0 + step * 5.2
+            frame = np.full((h, w, 3), (28, 36, 48), dtype=np.uint8)
+            frame[58:83, 180:421] = (24, 24, 30)
+            frame[57:59, 180:421] = (220, 225, 235)
+            frame[82:84, 180:421] = (220, 225, 235)
+            frame[59:82, 298:303] = (90, 90, 230)  # center target marker
+            ix = int(round(cx))
+            frame[59:82, max(180, ix - 2) : min(420, ix + 3)] = (255, 255, 255)  # sweeping knife line
+            fired, _ = solver.update(frame, dt)
+            if fired:
+                fired_at_x.append(cx)
+
+        self.assertEqual(len(fired_at_x), 1, f"Expected exactly 1 Soul Judgement fire, got {fired_at_x}")
+        self.assertAlmostEqual(fired_at_x[0], 294.0, delta=18.0)
+
+    def test_record_breaker_radial_vinyl_qte(self) -> None:
+        from fisch_macro.special_rods import RadialVinylQTESolver
+
+        solver = RadialVinylQTESolver(lead_s=0.024)
+        w, h = 420, 180
+        cx, cy, rad = 210, 90, 58
+        yy, xx = np.ogrid[:h, :w]
+        dist2 = (xx - cx) ** 2 + (yy - cy) ** 2
+        disc = dist2 <= rad ** 2
+        rim = (dist2 >= (rad - 14) ** 2) & disc
+        ang_map = np.arctan2(yy - cy, xx - cx) % (2.0 * math.pi)
+        target_angle = 1.6  # stationary cyan/gold notch
+
+        dt = 1.0 / 60.0
+        fired_angles: list[float] = []
+        for step in range(45):
+            needle_angle = (0.35 + step * 0.065) % (2.0 * math.pi)
+            frame = np.full((h, w, 3), (120, 105, 95), dtype=np.uint8)
+            frame[disc] = (24, 24, 28)
+            # Stationary target notch on rim
+            notch_mask = rim & (np.abs(((ang_map - target_angle + math.pi) % (2 * math.pi)) - math.pi) <= 0.14)
+            frame[notch_mask] = (255, 220, 50)
+            # Spinning needle on rim
+            needle_mask = rim & (np.abs(((ang_map - needle_angle + math.pi) % (2 * math.pi)) - math.pi) <= 0.08)
+            frame[needle_mask] = (255, 255, 255)
+            fired, _ = solver.update(frame, dt)
+            if fired:
+                fired_angles.append(needle_angle)
+
+        self.assertEqual(len(fired_angles), 1, f"Expected 1 Record Breaker vinyl hit, got {fired_angles}")
+        err = abs(((fired_angles[0] - target_angle + math.pi) % (2 * math.pi)) - math.pi)
+        self.assertLess(err, 0.32, f"Vinyl fired too far from notch: {err:.2f} rad")
+
+    def test_oppressor_parry_and_noiseform_3zone_beam(self) -> None:
+        from fisch_macro.special_rods import TrackZoneInterceptSolver
+
+        colors = VisionColors()
+        dt = 1.0 / 60.0
+
+        # --- Oppressor: glowing landing zone at x=430 -> steer -> parry when bar covers x=430 ---
+        opp = TrackZoneInterceptSolver("Oppressor")
+        for _ in range(5):
+            base = make_minigame_frame(width=600, height=40, bar_center=220.0, bar_width=100, fish_x=220.0, colors=colors)
+            det = detect_minigame_bar(base, colors)
+            opp.step(base, det, dt)
+
+        # Glowing projectile target appears at x=405..455
+        glow = make_minigame_frame(width=600, height=40, bar_center=220.0, bar_width=100, fish_x=220.0, colors=colors)
+        glow[6:34, 405:455] = (255, 230, 60)
+        det = detect_minigame_bar(glow, colors)
+        tx, fired, _ = opp.step(glow, det, dt)
+        self.assertIsNotNone(tx)
+        self.assertAlmostEqual(tx, 430.0, delta=18.0)
+        self.assertFalse(fired)
+
+        # Bar moves onto x=430 -> parry fires!
+        at_zone = make_minigame_frame(width=600, height=40, bar_center=430.0, bar_width=100, fish_x=220.0, colors=colors)
+        det2 = detect_minigame_bar(at_zone, colors)
+        _, fired2, badge2 = opp.step(at_zone, det2, dt)
+        self.assertTrue(fired2, "Oppressor failed to fire parry once bar covered landing zone")
+        self.assertIn("PARRY", badge2)
+
+        # --- Noiseform: 3 warning flashes highlight zone #2 at x=450 ---
+        nf = TrackZoneInterceptSolver("Noiseform")
+        for _ in range(5):
+            base = make_minigame_frame(width=600, height=40, bar_center=160.0, bar_width=100, fish_x=160.0, colors=colors)
+            nf.step(base, detect_minigame_bar(base, colors), dt)
+        last_tx = None
+        for pulse in range(6):
+            f = make_minigame_frame(width=600, height=40, bar_center=160.0, bar_width=100, fish_x=160.0, colors=colors)
+            if pulse % 2 == 0:
+                f[6:34, 420:480] = (240, 240, 255)  # flashing winning beam zone
+            tx_nf, _, _ = nf.step(f, detect_minigame_bar(f, colors), dt)
+            if tx_nf is not None:
+                last_tx = tx_nf
+        self.assertIsNotNone(last_tx, "Noiseform did not lock onto flashing zone")
+        self.assertAlmostEqual(last_tx, 450.0, delta=22.0)
+
+    def test_pinion_nevermoor_falling_object_intercept(self) -> None:
+        from fisch_macro.special_rods import FallingObjectInterceptor
+
+        colors = VisionColors()
+        solver = FallingObjectInterceptor()
+        reel = make_minigame_frame(width=600, height=40, bar_center=250.0, bar_width=110, fish_x=250.0, colors=colors)
+        det = detect_minigame_bar(reel, colors)
+        dt = 1.0 / 60.0
+        target_seen = None
+
+        for step in range(18):
+            upper = np.full((120, 600, 3), (26, 34, 46), dtype=np.uint8)
+            if step >= 2:
+                ny = 18 + (step - 2) * 6  # falling downward at 360 px/s toward x=410
+                if ny + 12 < 120:
+                    upper[ny : ny + 12, 404:416] = (255, 240, 120)
+            tx, _ = solver.step(upper, det, dt)
+            if tx is not None:
+                target_seen = tx
+
+        self.assertIsNotNone(target_seen, "FallingObjectInterceptor missed descending note/icicle")
+        self.assertAlmostEqual(target_seen, 410.0, delta=15.0)
+
+    def test_remembrance_white_vs_dark_and_dred_dual_fish(self) -> None:
+        from fisch_macro.special_rods import DREDTargetSolver, RemembranceTargetSolver
+
+        colors = VisionColors()
+
+        # --- Remembrance: white fish at x=300, dark fish chasing at x=345, bar_w=120 ---
+        frame = np.full((44, 600, 3), (18, 26, 36), dtype=np.uint8)
+        frame[6:38, 20:580] = (95, 102, 114)  # mid-tone track so both white & dark fish stand out
+        frame[8:36, 240:360] = (145, 152, 165)  # bar centered at 300, width 120
+        frame[4:40, 298:303] = (252, 252, 255)  # bright WHITE fish at 300
+        frame[4:40, 343:348] = (12, 14, 18)     # DARK fish at 345
+        det_rem = BarDetection(
+            active=True,
+            fish_x=300.0,
+            bar_left=240.0,
+            bar_right=360.0,
+            bar_center=300.0,
+            bar_width=120.0,
+            track_coverage=0.9,
+            track_left=20.0,
+            track_right=580.0,
+            track_width=560.0,
+            band_rows=(6, 38),
+        )
+        rem = RemembranceTargetSolver()
+        tx_rem, badge_rem = rem.step(frame, det_rem)
+        self.assertIsNotNone(tx_rem)
+        # Shifted left so white (300) remains inside [tx-60, tx+60] while dark (345) stays outside!
+        self.assertLess(tx_rem, 290.0, f"Remembrance failed to shift away from dark fish: {tx_rem}")
+        self.assertLessEqual(abs(300.0 - tx_rem), 55.0, "Remembrance dropped white fish outside bar!")
+        self.assertGreater(abs(345.0 - tx_rem), 60.0, "Remembrance left dark fish inside bar!")
+        self.assertIn("Dodging", badge_rem)
+
+        # --- D.R.E.D.: two entangled fish at x=270 and x=330 with 120px bar -> target midpoint ~300 ---
+        frame_d = np.full((44, 600, 3), (18, 26, 36), dtype=np.uint8)
+        frame_d[6:38, 20:580] = (42, 48, 62)
+        frame_d[8:36, 200:320] = (230, 232, 238)
+        frame_d[4:40, 268:273] = (20, 24, 34)   # fish #1 at 270
+        frame_d[4:40, 328:333] = (245, 245, 250)  # fish #2 at 330
+        det_dred = BarDetection(
+            active=True,
+            fish_x=270.0,
+            bar_left=200.0,
+            bar_right=320.0,
+            bar_center=260.0,
+            bar_width=120.0,
+            track_coverage=0.9,
+            track_left=20.0,
+            track_right=580.0,
+            track_width=560.0,
+            band_rows=(6, 38),
+        )
+        dred = DREDTargetSolver()
+        tx_dred, badge_dred = dred.step(frame_d, det_dred)
+        self.assertIsNotNone(tx_dred)
+        self.assertAlmostEqual(tx_dred, 300.0, delta=6.0)
+        self.assertIn("Dual", badge_dred)
+
+    def test_stellarwave_zodiac_wheel_ncc_matcher(self) -> None:
+        from fisch_macro.special_rods import ZodiacWheelSolver
+
+        def _make_glyph(idx: int) -> np.ndarray:
+            """Generate 6 visually distinct 24x24 Zodiac-like symbols."""
+            g = np.full((24, 24), 40.0, dtype=np.float32)
+            if idx == 0:  # plus cross
+                g[10:14, 4:20] = 230.0
+                g[4:20, 10:14] = 230.0
+            elif idx == 1:  # diagonal slash
+                for k in range(4, 20):
+                    g[k, max(0, k - 1) : min(24, k + 2)] = 230.0
+            elif idx == 2:  # hollow square
+                g[4:20, 4:7] = 230.0
+                g[4:20, 17:20] = 230.0
+                g[4:7, 4:20] = 230.0
+                g[17:20, 4:20] = 230.0
+            elif idx == 3:  # upper-left triangle
+                for r in range(4, 20):
+                    g[r, 4 : 24 - r] = 230.0
+            elif idx == 4:  # double horizontal bars
+                g[5:9, 4:20] = 230.0
+                g[15:19, 4:20] = 230.0
+            else:  # anti-diagonal X
+                for k in range(4, 20):
+                    g[k, max(0, 22 - k) : min(24, 25 - k)] = 230.0
+            return g
+
+        upper = np.full((80, 400, 3), (26, 30, 40), dtype=np.uint8)
+        reel = np.full((80, 400, 3), (26, 30, 40), dtype=np.uint8)
+        prompt_order = [0, 1, 2, 3, 4, 5]
+        shuffled_order = [4, 2, 5, 0, 3, 1]  # glyph #3 sits at slot index 4!
+        active_prompt_slot = 3  # glyph #3 is highlighted!
+
+        for i, gid in enumerate(prompt_order):
+            x0 = 28 + i * 58
+            g = _make_glyph(gid)
+            if i == active_prompt_slot:
+                # Highlighted golden glow around active Zodiac prompt
+                upper[24:56, x0 - 4 : x0 + 28] = (75, 220, 255)
+                upper[28:52, x0 : x0 + 24, 0] = np.clip(g * 0.4 + 40, 0, 255).astype(np.uint8)
+                upper[28:52, x0 : x0 + 24, 1] = np.clip(g * 0.95 + 20, 0, 255).astype(np.uint8)
+                upper[28:52, x0 : x0 + 24, 2] = np.clip(g + 20, 0, 255).astype(np.uint8)
+            else:
+                for ch in range(3):
+                    upper[28:52, x0 : x0 + 24, ch] = (g * 0.65).astype(np.uint8)
+
+        for j, gid in enumerate(shuffled_order):
+            x0 = 28 + j * 58
+            g = _make_glyph(gid)
+            for ch in range(3):
+                reel[28:52, x0 : x0 + 24, ch] = (g * 0.85).astype(np.uint8)
+
+        upper_rect = Rect(left=200, top=600, width=400, height=80)
+        reel_rect = Rect(left=200, top=700, width=400, height=80)
+        solver = ZodiacWheelSolver()
+        click_pos, badge = solver.step(upper, upper_rect, reel, reel_rect, dt=1.0 / 60.0)
+        self.assertIsNotNone(click_pos, f"ZodiacWheelSolver failed to match active glyph: {badge}")
+        expected_x = reel_rect.left + 28 + 4 * 58 + 12  # slot index 4
+        expected_y = reel_rect.top + 40
+        self.assertAlmostEqual(click_pos[0], expected_x, delta=6)
+        self.assertAlmostEqual(click_pos[1], expected_y, delta=6)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

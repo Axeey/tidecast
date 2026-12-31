@@ -22,6 +22,7 @@ class ControlDecision:
     effective_method: str = "hybrid"
     detected_rod_label: str = ""
     bar_ratio: float = 0.0
+    auto_inverted: bool = False
 
 
 class PredictivePDController:
@@ -31,7 +32,10 @@ class PredictivePDController:
     Key features:
       - Automatic Rod Control Detection ("Auto" mode): measures real-time `bar_width / track_width`
         on every catch and dynamically picks the ideal tracking mode (Predict / Hybrid / Spam)
-        and PD gains for narrow, balanced, or high-control/custom-skinned rods automatically.
+        and PD gains for narrow, balanced, wide, or dynamically shrinking rods (Castbound,
+        Ruinous Oath, Blade of Glorp, Silly Fun Happy Bossfight).
+      - Automatic Control-Inversion Detection: detects inverted-input phases (e.g. Dreambreaker
+        at 40% progress) directly from closed-loop bar acceleration and flips output automatically.
       - Resolution-independent normalization to a 600px reference track (identical feel on
         720p, 1080p, 1440p, 4K, and windowed Roblox).
       - Single-frame particle glitch rejection & velocity clamping to prevent wild bar flings.
@@ -60,6 +64,13 @@ class PredictivePDController:
         self._bar_samples: int = 0
         self._detected_rod_label: str = ""
         self._effective_method: str = "hybrid"
+        # Closed-loop adaptive inversion detection (Dreambreaker & future inverted phases)
+        self._auto_inverted: bool = False
+        self._last_sent_hold: Optional[bool] = None
+        self._same_cmd_frames: int = 0
+        self._invert_evidence: int = 0
+        self._invert_wrong_s: float = 0.0
+        self._invert_cooldown_s: float = 0.0
 
     @property
     def detected_rod_label(self) -> str:
@@ -68,6 +79,10 @@ class PredictivePDController:
     @property
     def effective_method(self) -> str:
         return self._effective_method
+
+    @property
+    def auto_inverted(self) -> bool:
+        return self._auto_inverted
 
     def reset(self) -> None:
         self._prev_fish_x = None
@@ -84,44 +99,154 @@ class PredictivePDController:
         self._ema_bar_ratio = None
         self._bar_samples = 0
         self._detected_rod_label = ""
+        self._auto_inverted = False
+        self._last_sent_hold = None
+        self._same_cmd_frames = 0
+        self._invert_evidence = 0
+        self._invert_wrong_s = 0.0
+        self._invert_cooldown_s = 0.0
+
+    def notify_actual_hold(self, actual_hold: bool) -> None:
+        """Inform controller if an external gate (e.g. Lullaby metronome) overrode physical M1."""
+        if self._last_sent_hold != actual_hold:
+            self._last_sent_hold = actual_hold
+            self._same_cmd_frames = 0
+
+    def _effective_invert(self) -> bool:
+        return bool(self.params.invert_direction) ^ bool(self._auto_inverted)
 
     def _apply_invert(self, hold: bool) -> bool:
-        return (not hold) if self.params.invert_direction else hold
+        return (not hold) if self._effective_invert() else hold
+
+    def _record_sent_hold(self, sent_hold: bool) -> bool:
+        if self._last_sent_hold is not None and self._last_sent_hold == sent_hold:
+            self._same_cmd_frames += 1
+        else:
+            self._last_sent_hold = sent_hold
+            self._same_cmd_frames = 1
+        return sent_hold
+
+    def _update_inversion_detector(
+        self,
+        bar_x: float,
+        prev_bar_x: float,
+        prev_bar_vel: float,
+        bar_width: float,
+        roi_width: float,
+        dt: float,
+    ) -> None:
+        """
+        Detect control-sign inversion (e.g. Dreambreaker 40% inverted phase) from
+        closed-loop bar acceleration away from rail edges.
+        """
+        if self._invert_cooldown_s > 0.0:
+            self._invert_cooldown_s = max(0.0, self._invert_cooldown_s - dt)
+            return
+        if self._last_sent_hold is None or self._same_cmd_frames < 2:
+            return
+        if dt < 0.003 or dt > 0.085:
+            return
+
+        # Stay well clear of both track rail walls so wall bounces never masquerade as inversion
+        wall_margin = max(roi_width * 0.08, bar_width * 0.56 + 6.0)
+        if wall_margin >= roi_width * 0.45:
+            wall_margin = roi_width * 0.22
+        if not (
+            wall_margin < bar_x < (roi_width - wall_margin)
+            and wall_margin < prev_bar_x < (roi_width - wall_margin)
+        ):
+            self._invert_evidence = max(0, self._invert_evidence - 1)
+            if self._invert_evidence == 0:
+                self._invert_wrong_s = 0.0
+            return
+
+        bar_acc = (self._bar_vel - prev_bar_vel) / dt
+        # Physical direction expected from the last sent hold under current effective inversion
+        eff_inv = self._effective_invert()
+        expected_right = (not self._last_sent_hold) if eff_inv else self._last_sent_hold
+        expected_sign = 1.0 if expected_right else -1.0
+        aligned_acc = expected_sign * bar_acc
+
+        if aligned_acc < -240.0:
+            self._invert_evidence += 1
+            self._invert_wrong_s += dt
+            if self._invert_evidence >= 4 and self._invert_wrong_s >= 0.045:
+                self._auto_inverted = not self._auto_inverted
+                self._invert_evidence = 0
+                self._invert_wrong_s = 0.0
+                self._invert_cooldown_s = 0.30
+                self._same_cmd_frames = 0
+        elif aligned_acc > 120.0:
+            self._invert_evidence = max(0, self._invert_evidence - 2)
+            self._invert_wrong_s = 0.0
+        elif abs(bar_acc) < 80.0:
+            self._invert_evidence = max(0, self._invert_evidence - 1)
+            if self._invert_evidence == 0:
+                self._invert_wrong_s = 0.0
 
     def _resolve_auto_tuning(
         self,
         bar_width: float,
         track_width: float,
+        perfect_catch_mode: bool = False,
     ) -> tuple[str, float, float, float, float, int, float]:
         """
         Return (effective_method, kp, kd_bar, kd_fish, deadzone_ref, spam_pulse_ms, ab_boost).
         """
         raw_method = self.params.tracking_method.strip().lower()
-        if bar_width > 6.0 and track_width > 20.0:
-            ratio = max(0.04, min(0.75, bar_width / track_width))
+        if bar_width > 4.0 and track_width > 20.0:
+            ratio = max(0.01, min(0.75, bar_width / track_width))
             self._bar_samples += 1
             if self._ema_bar_ratio is None:
                 self._ema_bar_ratio = ratio
             else:
-                a = 0.45 if self._bar_samples <= 5 else 0.12
+                # Adapt faster downward so shrinking rods (Castbound, Ruinous Oath, Blade of Glorp,
+                # Silly Fun Happy Bossfight) tighten gains immediately before the fish can slip out.
+                if self._bar_samples <= 5:
+                    a = 0.48
+                elif ratio < self._ema_bar_ratio:
+                    a = 0.35
+                else:
+                    a = 0.14
                 self._ema_bar_ratio = a * ratio + (1.0 - a) * self._ema_bar_ratio
 
         if raw_method != "auto":
             self._effective_method = raw_method
+            kp = self.params.kp
+            kd_bar = self.params.kd_bar
+            kd_fish = self.params.kd_fish
+            dz = self.params.deadzone_px
+            ab_boost = self.params.ankle_breaker_boost
+            if perfect_catch_mode:
+                dz *= 0.60
+                kd_bar *= 1.15
+                kd_fish *= 1.18
             return (
                 raw_method,
-                self.params.kp,
-                self.params.kd_bar,
-                self.params.kd_fish,
-                self.params.deadzone_px,
+                kp,
+                kd_bar,
+                kd_fish,
+                dz,
                 self.params.spam_pulse_ms,
-                self.params.ankle_breaker_boost,
+                ab_boost,
             )
 
         r = self._ema_bar_ratio if self._ema_bar_ratio is not None else 0.20
         pct = int(round(r * 100.0))
+
+        if perfect_catch_mode:
+            # Castbound / Ruinous Oath / Fabulous / Fangsplitter: never let fish touch bar edge
+            # while bar dynamically shrinks (e.g. 44% -> 15%). Avoid PWM hover jitter.
+            if r < 0.21:
+                self._effective_method = "predict"
+                self._detected_rod_label = f"Perfect Catch · Tight ({pct}% · Predict)"
+                return ("predict", 1.72, 0.30, 0.16, 1.1, 26, 1.65)
+            self._effective_method = "hybrid"
+            self._detected_rod_label = f"Perfect Catch ({pct}% · Hybrid)"
+            return ("hybrid", 1.48, 0.29, 0.13, 1.5, 30, 1.55)
+
         if r < 0.145:
-            # Narrow / Low-Control rod (Tryhard, Dusk Wire, No-Life) -> aggressive Predict
+            # Narrow / Low-Control rod (Tryhard, Dusk Wire, No-Life, 1% Bossfight) -> aggressive Predict
             self._effective_method = "predict"
             self._detected_rod_label = f"Auto · Narrow Rod ({pct}% · Predict)"
             return ("predict", 1.65, 0.26, 0.14, 1.8, 28, 1.60)
@@ -149,6 +274,8 @@ class PredictivePDController:
         roi_width: float,
         dt: float,
         bar_width: float = 0.0,
+        auto_invert_detect: bool = True,
+        perfect_catch_mode: bool = False,
     ) -> ControlDecision:
         """Compute whether LMB should be held down for the current frame."""
         dt = max(1e-4, min(dt, 0.25))
@@ -158,7 +285,7 @@ class PredictivePDController:
         occluded = False
 
         method, kp, kd_bar, kd_fish, base_dz, spam_ms, ab_boost = self._resolve_auto_tuning(
-            bar_width, roi_width
+            bar_width, roi_width, perfect_catch_mode=perfect_catch_mode
         )
         cur_ratio = self._ema_bar_ratio or (bar_width / roi_width if bar_width > 0 else 0.0)
 
@@ -194,8 +321,9 @@ class PredictivePDController:
                     0.0, min(roi_width, self._prev_fish_x + (self._fish_vel / scale) * dt)
                 )
             else:
+                sent = self._record_sent_hold(self._apply_invert(self._mouse_down))
                 return ControlDecision(
-                    hold_left_mouse=self._apply_invert(self._mouse_down),
+                    hold_left_mouse=sent,
                     signal=0.0,
                     error_px=0.0,
                     fish_vel=self._fish_vel,
@@ -204,6 +332,7 @@ class PredictivePDController:
                     effective_method=method,
                     detected_rod_label=self._detected_rod_label,
                     bar_ratio=cur_ratio,
+                    auto_inverted=self._auto_inverted,
                 )
         else:
             self._occlusion_elapsed_ms = 0.0
@@ -217,8 +346,9 @@ class PredictivePDController:
             if self._prev_bar_x is not None:
                 bar_x = max(0.0, min(roi_width, self._prev_bar_x + (self._bar_vel / scale) * dt))
             else:
+                sent = self._record_sent_hold(self._apply_invert(self._mouse_down))
                 return ControlDecision(
-                    hold_left_mouse=self._apply_invert(self._mouse_down),
+                    hold_left_mouse=sent,
                     signal=0.0,
                     error_px=0.0,
                     fish_vel=self._fish_vel,
@@ -227,20 +357,33 @@ class PredictivePDController:
                     effective_method=method,
                     detected_rod_label=self._detected_rod_label,
                     bar_ratio=cur_ratio,
+                    auto_inverted=self._auto_inverted,
                 )
         else:
-            if self._prev_bar_x is not None:
-                raw_bv = ((bar_x - self._prev_bar_x) * scale) / dt
+            prev_bx = self._prev_bar_x
+            prev_bv = self._bar_vel
+            if prev_bx is not None:
+                raw_bv = ((bar_x - prev_bx) * scale) / dt
                 raw_bv = max(-self.MAX_VEL_REF, min(self.MAX_VEL_REF, raw_bv))
                 self._bar_vel = alpha * raw_bv + (1.0 - alpha) * self._bar_vel
+                if auto_invert_detect and not occluded:
+                    self._update_inversion_detector(
+                        bar_x=bar_x,
+                        prev_bar_x=prev_bx,
+                        prev_bar_vel=prev_bv,
+                        bar_width=bar_width,
+                        roi_width=roi_width,
+                        dt=dt,
+                    )
             self._prev_bar_x = bar_x
 
         # Dash-aware edge clamping: clamp to wall unless fish is already darting away from that wall
         edge_margin = max(roi_width * self.params.edge_clamp_ratio, bar_width * 0.25)
         if fish_x <= edge_margin and self._fish_vel <= 75.0:
             self._mouse_down = False
+            sent = self._record_sent_hold(self._apply_invert(False))
             return ControlDecision(
-                hold_left_mouse=self._apply_invert(False),
+                hold_left_mouse=sent,
                 signal=-999.0,
                 error_px=fish_x - bar_x,
                 fish_vel=self._fish_vel,
@@ -250,11 +393,13 @@ class PredictivePDController:
                 effective_method=method,
                 detected_rod_label=self._detected_rod_label,
                 bar_ratio=cur_ratio,
+                auto_inverted=self._auto_inverted,
             )
         if fish_x >= roi_width - edge_margin and self._fish_vel >= -75.0:
             self._mouse_down = True
+            sent = self._record_sent_hold(self._apply_invert(True))
             return ControlDecision(
-                hold_left_mouse=self._apply_invert(True),
+                hold_left_mouse=sent,
                 signal=999.0,
                 error_px=fish_x - bar_x,
                 fish_vel=self._fish_vel,
@@ -264,6 +409,7 @@ class PredictivePDController:
                 effective_method=method,
                 detected_rod_label=self._detected_rod_label,
                 bar_ratio=cur_ratio,
+                auto_inverted=self._auto_inverted,
             )
 
         error_px = fish_x - bar_x
@@ -305,7 +451,12 @@ class PredictivePDController:
         #   - Once slowed down inside deadzone in Spam/Hybrid, run signal-biased proportional PWM hover
         #     so asymmetric gravity never causes slow drift or oscillation.
         pwm_period = max(0.048, (spam_ms * 1.8) / 1000.0)
-        if method in ("spam", "hybrid") and abs(error_ref) <= dz and abs(self._fish_vel) < 120.0:
+        if (
+            method in ("spam", "hybrid")
+            and not perfect_catch_mode
+            and abs(error_ref) <= dz
+            and abs(self._fish_vel) < 120.0
+        ):
             if abs(self._bar_vel) >= 160.0:
                 self._mouse_down = self._bar_vel < 0.0
             else:
@@ -314,7 +465,7 @@ class PredictivePDController:
                 duty = max(0.25, min(0.70, 0.50 + signal * 0.03))
                 self._mouse_down = self._spam_timer_s >= (pwm_period * (1.0 - duty))
         else:
-            hyst = self.params.hysteresis_px
+            hyst = self.params.hysteresis_px * (0.6 if perfect_catch_mode else 1.0)
             if self._mouse_down:
                 if signal < -(dz - hyst):
                     self._mouse_down = False
@@ -322,8 +473,9 @@ class PredictivePDController:
                 if signal > (dz + hyst):
                     self._mouse_down = True
 
+        sent = self._record_sent_hold(self._apply_invert(self._mouse_down))
         return ControlDecision(
-            hold_left_mouse=self._apply_invert(self._mouse_down),
+            hold_left_mouse=sent,
             signal=signal,
             error_px=error_px,
             fish_vel=self._fish_vel,
@@ -333,4 +485,6 @@ class PredictivePDController:
             effective_method=method,
             detected_rod_label=self._detected_rod_label,
             bar_ratio=cur_ratio,
+            auto_inverted=self._auto_inverted,
         )
+

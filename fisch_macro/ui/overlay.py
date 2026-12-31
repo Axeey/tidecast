@@ -114,7 +114,10 @@ def draw_hud_card(
     c.create_text(width - 14, 62, anchor="e", text=right_stat, fill=ACCENT, font=("Segoe UI", 14, "bold"))
 
     if snap.state == MacroState.REELING:
-        action_sub = "Reeling · holding M1" if snap.mouse_down else "Reeling · releasing M1"
+        if snap.special_status:
+            action_sub = snap.special_status[:36]
+        else:
+            action_sub = "Reeling · holding M1" if snap.mouse_down else "Reeling · releasing M1"
     elif snap.state == MacroState.SHAKING:
         method_tag = snap.shake_method or "Vision"
         if method_tag == "UI Nav":
@@ -125,7 +128,8 @@ def draw_hud_card(
             action_sub = "Vision click · scanning Shake ROI"
     else:
         action_sub = snap.last_event[:36]
-    c.create_text(14, 82, anchor="w", text=action_sub, fill=MUTED, font=("Segoe UI", 8))
+    sub_col = "#F59E0B" if (snap.decision and snap.decision.auto_inverted) else (ACCENT if (snap.state == MacroState.REELING and snap.special_status) else MUTED)
+    c.create_text(14, 82, anchor="w", text=action_sub, fill=sub_col, font=("Segoe UI", 8, "bold" if sub_col != MUTED else "normal"))
 
     # Mini tracking rail (rounded well, mapped 1:1 to true detected track_left..track_right)
     rx0, ry0, rx1, ry1 = 14, 97, width - 14, 117
@@ -167,6 +171,15 @@ def draw_hud_card(
         if det.fish_x is not None:
             fx = max(rx0 + 4, min(rx1 - 4, rx0 + (det.fish_x - t_off) * scale))
             c.create_rectangle(fx - 1.5, ry0 + 3, fx + 1.5, ry1 - 3, fill="#FFFFFF", outline="")
+    elif snap.state == MacroState.REELING and snap.special_status:
+        c.create_text(
+            (rx0 + rx1) / 2.0,
+            (ry0 + ry1) / 2.0,
+            anchor="center",
+            text=f"●  {snap.special_status[:28]}",
+            fill="#4ADE80",
+            font=("Segoe UI", 8, "bold"),
+        )
     elif snap.state == MacroState.SHAKING:
         shake_rail_txt = (
             f"●  {snap.shake_clicks} Shake hit" + ("" if snap.shake_clicks == 1 else "s")
@@ -225,18 +238,21 @@ def draw_hud_card(
 
     # Profile / Auto-Detected Rod line
     c.create_text(14, 231, anchor="w", text="ROD", fill=DIM, font=("Segoe UI", 7, "bold"))
-    rod_display = (
-        snap.detected_rod.removeprefix("Auto · ")
-        if (config.pd.tracking_method.lower() == "auto" and snap.detected_rod)
-        else config.active_profile
-    )
+    if config.special_rods.rod_mode != "Auto":
+        rod_display = config.special_rods.rod_mode
+    elif config.pd.tracking_method.lower() == "auto" and snap.detected_rod:
+        rod_display = snap.detected_rod.removeprefix("Auto · ")
+    else:
+        rod_display = config.active_profile
     if len(rod_display) > 27:
         rod_display = rod_display[:26].rstrip() + "…"
     c.create_text(48, 231, anchor="w", text=rod_display, fill=TEXT, font=("Segoe UI", 9, "bold"))
 
     # 2x2 Rounded Mini Status Pills with indicator dots
     eff_track = config.pd.tracking_method
-    if eff_track.lower() == "auto" and snap.decision and snap.decision.effective_method:
+    if config.special_rods.rod_mode != "Auto":
+        eff_track = config.special_rods.rod_mode
+    elif eff_track.lower() == "auto" and snap.decision and snap.decision.effective_method:
         eff_track = f"Auto · {snap.decision.effective_method.title()}"
     pills = [
         ("Aquarium On" if u.auto_aquarium_enabled else "Aquarium Off", u.auto_aquarium_enabled),
