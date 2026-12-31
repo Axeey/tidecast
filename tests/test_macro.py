@@ -1776,6 +1776,183 @@ class TestUniversalMultiRodV230(unittest.TestCase):
                             violations.append(f"{p.relative_to(repo_root)}:{lineno}: {line.strip()}")
         self.assertEqual(violations, [], f"Forbidden non-external API references found: {violations}")
 
+    def test_black_fairy_permanent_center_cross_full_bar_lock(self) -> None:
+        """Black Fairy's permanent center cross emblem must NEVER split the catch bar in half or hijack fish_x."""
+        colors = VisionColors()
+        bar_l, bar_r = 350, 644
+        bar_mid = (bar_l + bar_r) // 2
+        true_bc = 0.5 * (bar_l + bar_r)
+        true_bw = float(bar_r - bar_l + 1)
+
+        for label, fx in (("fish_over_cross", bar_mid), ("fish_far_right", 785)):
+            with self.subTest(case=label):
+                frame = _render_special_rod_frame(
+                    w=1180,
+                    h=200,
+                    r0=98,
+                    r1=139,
+                    track_l=210,
+                    track_r=970,
+                    bar_l=bar_l,
+                    bar_r=bar_r,
+                    fish_x=fx,
+                    bar_bgr=(40, 40, 44),
+                    border_bgr=(112, 116, 114),
+                    track_bgr=(24, 24, 26),
+                    fish_bgr=(215, 218, 222),
+                    fish_protrude=True,
+                    guitar_ends=True,
+                    strings=True,
+                )
+                # Paint a prominent permanent 3D metallic center cross inside the catch bar
+                frame[101:138, bar_mid - 7 : bar_mid + 8] = (20, 22, 24)
+                frame[102:137, bar_mid - 4 : bar_mid + 5] = (145, 148, 152)
+                frame[112:124, bar_mid - 14 : bar_mid + 15] = (158, 160, 165)
+
+                det = detect_minigame_bar(frame, colors)
+                self.assertTrue(det.active, f"{label} failed to detect full bar")
+                self.assertIsNotNone(det.bar_center)
+                self.assertIsNotNone(det.fish_x)
+                self.assertAlmostEqual(det.bar_width, true_bw, delta=12.0, msg=f"{label} split bar width={det.bar_width}")
+                self.assertAlmostEqual(det.bar_center, true_bc, delta=8.0, msg=f"{label} bar_center={det.bar_center}")
+                self.assertAlmostEqual(det.fish_x, float(fx), delta=10.0, msg=f"{label} fish_x hijacked={det.fish_x}")
+
+    def test_floating_hud_text_catch_banner_and_hotbar_rejected(self) -> None:
+        """Floating catch banner text, sunburst rays, buff tooltip text, and bottom hotbar must return inactive."""
+        colors = VisionColors()
+        h, w = 200, 1381
+        frame = np.full((h, w, 3), (84, 54, 34), dtype=np.uint8)
+        # Bright blue water on left + gray pier rock in middle (mimicking real Fisch idle/post-catch viewport)
+        frame[:, :280] = (210, 150, 75)
+        frame[:, 280:1050] = (92, 74, 62)
+
+        # Top banner text ("You just caught a Sparkling Big...") with sunburst rays behind it
+        for x in range(210, 1140, 10):
+            frame[36:52, x : x + 5] = (242, 242, 245)
+            frame[38:50, x + 5 : x + 7] = (18, 18, 22)
+        for ray in range(-5, 6):
+            for yy in range(6, 72):
+                xx = 690 + int(ray * (yy - 6) * 0.9)
+                if 2 <= xx < w - 2:
+                    frame[yy, xx - 2 : xx + 3] = (165, 200, 235)
+
+        # Yellow rod buff tooltip line ("Makes fish 50% bigger, Decreases Lure Speed...")
+        for x in range(180, 1190, 9):
+            frame[123:136, x : x + 5] = (20, 195, 245)
+            frame[124:135, x + 5 : x + 7] = (22, 22, 26)
+
+        # White "Press (G) To Open" text line
+        for x in range(600, 770, 8):
+            frame[166:178, x : x + 4] = (240, 240, 245)
+
+        # Bottom 9-slot hotbar border starting at y=181
+        frame[181:183, 305:1075] = (210, 210, 220)
+        frame[183:200, 305:1075] = (28, 28, 32)
+        for k in range(10):
+            sx = 305 + k * 85
+            frame[181:200, sx : sx + 2] = (185, 185, 195)
+
+        det = detect_minigame_bar(frame, colors)
+        self.assertFalse(det.active, f"False positive on floating HUD text + hotbar scene: {det}")
+
+    def test_dark_ocean_track_bounds_clamped(self) -> None:
+        """Flat dark night ocean outside the playable track must not stretch track_left/track_right."""
+        colors = VisionColors()
+        frame = _render_special_rod_frame(
+            w=1381,
+            h=200,
+            r0=100,
+            r1=141,
+            track_l=302,
+            track_r=1078,
+            bar_l=543,
+            bar_r=837,
+            fish_x=690,
+            bar_bgr=(40, 40, 44),
+            border_bgr=(112, 116, 114),
+            track_bgr=(22, 22, 24),
+            fish_bgr=(215, 218, 222),
+            fish_protrude=True,
+            guitar_ends=False,
+            strings=True,
+            bg_bgr=(82, 54, 34),  # Flat dark night ocean (max3 = 82 <= 96!)
+        )
+        det = detect_minigame_bar(frame, colors)
+        self.assertTrue(det.active)
+        self.assertIsNotNone(det.track_left)
+        self.assertIsNotNone(det.track_right)
+        self.assertGreater(det.track_left, 270.0, f"track_left bled into flat dark ocean: {det.track_left}")
+        self.assertLess(det.track_right, 1110.0, f"track_right bled into flat dark ocean: {det.track_right}")
+
+    def test_locked_slide_in_recovery_and_post_catch_teleport_rejection(self) -> None:
+        """Locked mode must follow fast vertical slide-in (dy=-20px) and reject post-catch teleports."""
+        colors = VisionColors()
+        common = dict(
+            w=1381,
+            h=200,
+            track_l=302,
+            track_r=1078,
+            bar_l=543,
+            bar_r=837,
+            fish_x=690,
+            bar_bgr=(40, 40, 44),
+            border_bgr=(112, 116, 114),
+            track_bgr=(24, 24, 26),
+            fish_bgr=(215, 218, 222),
+            fish_protrude=True,
+            strings=True,
+        )
+        f_start = _render_special_rod_frame(r0=140, r1=181, **common)
+        d0 = detect_minigame_bar(f_start, colors)
+        self.assertTrue(d0.active)
+        self.assertIsNotNone(d0.band_rows)
+
+        # Bar slides upward by 20px in a single frame (faster than ±6px locked jitter window)
+        f_slid = _render_special_rod_frame(r0=120, r1=161, **common)
+        d1 = detect_minigame_bar(
+            f_slid,
+            colors,
+            locked_band=d0.band_rows,
+            prev_fish_x=d0.fish_x,
+            prev_bar_center=d0.bar_center,
+            prev_bar_width=d0.bar_width,
+            prev_track_bounds=(d0.track_left, d0.track_right) if d0.track_left is not None else None,
+            locked_style=d0.bar_style,
+        )
+        self.assertTrue(d1.active, "Dropped bar during fast upward slide-in")
+        self.assertIsNotNone(d1.band_rows)
+        self.assertAlmostEqual(d1.band_rows[0], 120, delta=3)
+        self.assertAlmostEqual(d1.bar_width, 295.0, delta=8.0)
+
+        # After catch ends, real bar vanishes and an unrelated narrow box sits at a different y/height
+        f_after = _render_special_rod_frame(
+            w=1381,
+            h=200,
+            r0=20,
+            r1=76,
+            track_l=200,
+            track_r=1100,
+            bar_l=610,
+            bar_r=690,
+            fish_x=740,
+            bar_bgr=(40, 40, 44),
+            border_bgr=(112, 116, 114),
+            track_bgr=(24, 24, 26),
+            fish_bgr=(215, 218, 222),
+            progress_bar=False,
+        )
+        d_end = detect_minigame_bar(
+            f_after,
+            colors,
+            locked_band=d1.band_rows,
+            prev_fish_x=d1.fish_x,
+            prev_bar_center=d1.bar_center,
+            prev_bar_width=d1.bar_width,
+            prev_track_bounds=(d1.track_left, d1.track_right) if d1.track_left is not None else None,
+            locked_style=d1.bar_style,
+        )
+        self.assertFalse(d_end.active, f"Locked fallback teleported to unrelated HUD box: {d_end}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -571,6 +571,7 @@ def _detect_universal_bar(
         _ensure_csums()
 
     row_mask_cache: dict[int, np.ndarray] = {}
+    row_gx_cache: dict[int, Tuple[np.ndarray, np.ndarray]] = {}
 
     def _get_row_mask(r: int) -> np.ndarray:
         cached = row_mask_cache.get(r)
@@ -586,6 +587,22 @@ def _detect_universal_bar(
         row_mask_cache[r] = m
         return m
 
+    def _get_row_gx_csums(r: int) -> Tuple[np.ndarray, np.ndarray]:
+        cached = row_gx_cache.get(r)
+        if cached is not None:
+            return cached
+        lo = max(0, r - 1)
+        hi = min(h, r + 2)
+        sl = gx_rgb[lo:hi, :]
+        n_rows = sl.shape[0]
+        val_cs = np.zeros((n_rows, w), dtype=np.int32)
+        np.cumsum(sl.astype(np.int32), axis=1, out=val_cs[:, 1:])
+        hi_cs = np.zeros((n_rows, w), dtype=np.int32)
+        np.cumsum((sl >= 16).astype(np.int32), axis=1, out=hi_cs[:, 1:])
+        res = (val_cs, hi_cs)
+        row_gx_cache[r] = res
+        return res
+
     def _has_progress_bar_below(r1: int) -> bool:
         if prog_row_flags is None or (r1 + 52) >= h:
             return False
@@ -598,7 +615,7 @@ def _detect_universal_bar(
 
     # Best candidate tuple + cached band stats for zero-duplicate fish tracking
     best_cand: Optional[Tuple[float, int, int, int, int, float, float, float, float, float, bool, bool]] = None
-    best_band_stats: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
+    best_band_stats: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
     max_wall_peaks = 12 if local_locked is not None else 10
 
     def _eval_pairs(pairs: list[Tuple[int, int]]) -> None:
@@ -708,6 +725,8 @@ def _detect_universal_bar(
             np.cumsum(band_col_bgr, axis=0, out=bgr_xcsum[1:])
             int_gy_xcsum = np.zeros(w + 1, dtype=np.float32)
             np.cumsum(col_int_gy, out=int_gy_xcsum[1:])
+            gx_xcsum = np.zeros(w, dtype=np.float32)
+            np.cumsum(wall_str, out=gx_xcsum[1:])
 
             wall_frac_m3 = _sliding_max_1d(wall_frac, 3)
             protr_max_4 = _sliding_max_1d(np.maximum(ab_str, bl_str), 4)
@@ -789,7 +808,9 @@ def _detect_universal_bar(
             else:
                 height_factor = 1.0
             prog_bonus = 1.55 if has_prog else 1.0
-            width_cap = max(96, int(w * 0.16))
+            width_cap = 140
+            top_gx_val_cs, top_gx_hi_cs = _get_row_gx_csums(r0)
+            bot_gx_val_cs, bot_gx_hi_cs = _get_row_gx_csums(r1)
 
             for lx, rx, tag, cfill in cand_pairs:
                 bw = rx - lx + 1
@@ -845,12 +866,46 @@ def _detect_universal_bar(
                     if max_w < 0.35 or (both_fill < 0.50 and ridge_fill < 0.45):
                         continue
                 else:  # "chrom"
-                    if eff_cfill < 0.62:
+                    if eff_cfill < 0.62 or max_w < 0.38:
                         continue
                     if both_fill < 0.36 and not (top_fill >= 0.58 and bot_fill >= 0.58):
                         continue
-                    if min_w < 0.24 and eff_cfill < 0.78:
+                    if min_w < 0.18 and eff_cfill < 0.85:
                         continue
+
+                # Reject boxes whose top or bottom "border" is actually fragmented floating text
+                # (e.g. "Makes fish 50% bigger...", "You just caught...", "Press (G) To Open").
+                # Solid horizontal bar borders have tiny horizontal gradient gx along r0/r1 even
+                # on rainbow gradients or when a fish indicator crosses the border.
+                bx_a = min(w - 2, lx + 2)
+                bx_b = max(bx_a + 1, min(w - 1, rx - 1))
+                b_len = float(bx_b - bx_a)
+                if b_len >= 12.0:
+                    inv_bl = 1.0 / b_len
+                    top_min_gx = float(np.min(top_gx_val_cs[:, bx_b] - top_gx_val_cs[:, bx_a])) * inv_bl
+                    top_min_hi = int(np.min(top_gx_hi_cs[:, bx_b] - top_gx_hi_cs[:, bx_a]))
+                    if top_min_gx >= 8.5 and max(0, top_min_hi - 5) * inv_bl >= 0.10:
+                        continue
+                    bot_min_gx = float(np.min(bot_gx_val_cs[:, bx_b] - bot_gx_val_cs[:, bx_a])) * inv_bl
+                    bot_min_hi = int(np.min(bot_gx_hi_cs[:, bx_b] - bot_gx_hi_cs[:, bx_a]))
+                    if bot_min_gx >= 8.5 and max(0, bot_min_hi - 5) * inv_bl >= 0.10:
+                        continue
+
+                bar_c = 0.5 * (lx + rx)
+                in_a = lx + 2
+                in_b = rx - 1 if rx - 1 > in_a else in_a + 1
+                in_bgr = (bgr_xcsum[in_b] - bgr_xcsum[in_a]) / float(in_b - in_a)
+                ib0, ib1, ib2 = float(in_bgr[0]), float(in_bgr[1]), float(in_bgr[2])
+                in_sat = max(ib0, ib1, ib2) - min(ib0, ib1, ib2)
+                int_gy_in = float(int_gy_xcsum[in_b] - int_gy_xcsum[in_a]) / float(in_b - in_a)
+                gx_a = min(w - 2, lx + 3)
+                gx_b = max(gx_a + 1, min(w - 1, rx - 2))
+                int_gx_in = float(gx_xcsum[gx_b] - gx_xcsum[gx_a]) / float(gx_b - gx_a)
+
+                # Reject 2D pixelated UI text, catch banners, sunburst rays, and hotbar item clutter
+                # (real catch bars — even with fish dagger/center emblem/rainbow gradient — have clean interiors!)
+                if int_gy_in >= 9.0 and int_gx_in >= 9.0:
+                    continue
 
                 split_penalty = 1.0
                 if bw > 44:
@@ -888,27 +943,68 @@ def _detect_universal_bar(
                                 split_penalty *= 0.16
                                 break
 
-                bar_c = 0.5 * (lx + rx)
-                in_a = lx + 2
-                in_b = rx - 1 if rx - 1 > in_a else in_a + 1
-                in_bgr = (bgr_xcsum[in_b] - bgr_xcsum[in_a]) / float(in_b - in_a)
-                ib0, ib1, ib2 = float(in_bgr[0]), float(in_bgr[1]), float(in_bgr[2])
-                in_sat = max(ib0, ib1, ib2) - min(ib0, ib1, ib2)
+                l_protr = float(protr_max_4[lx])
+                r_protr = float(protr_max_4[rx])
 
+                # Continuation penalty (applies to ALL tags so a poisoned prev_bar_width cannot stay stuck
+                # on a half-bar split by a center cross emblem or fish dagger!). Checks both near window
+                # and far window (jumping cleanly past a ~24px cross/dagger).
                 cont_penalty = 1.0
-                if tag == "dual":
-                    if lx >= 26:
-                        ca, cb = lx - 24, lx - 10
-                        c_dst = float(dist_csum[cb] - dist_csum[ca]) / float(cb - ca)
-                        c_rdg = float(ridge_csum[cb] - ridge_csum[ca]) / float(cb - ca)
-                        if (eff_cfill >= 0.65 and c_dst >= 0.72) or (ridge_fill >= 0.65 and c_rdg >= 0.72):
-                            cont_penalty *= 0.30
-                    if rx <= w - 27:
-                        ca, cb = rx + 11, rx + 25
-                        c_dst = float(dist_csum[cb] - dist_csum[ca]) / float(cb - ca)
-                        c_rdg = float(ridge_csum[cb] - ridge_csum[ca]) / float(cb - ca)
-                        if (eff_cfill >= 0.65 and c_dst >= 0.72) or (ridge_fill >= 0.65 and c_rdg >= 0.72):
-                            cont_penalty *= 0.30
+                if lx >= 26:
+                    ca, cb = lx - 24, lx - 10
+                    c_dst = float(dist_csum[cb] - dist_csum[ca]) / float(cb - ca)
+                    c_rdg = float(ridge_csum[cb] - ridge_csum[ca]) / float(cb - ca)
+                    near_hit = (eff_cfill >= 0.65 and c_dst >= 0.72) or (ridge_fill >= 0.65 and c_rdg >= 0.72)
+                    far_hit = False
+                    if not near_hit and lx >= 62:
+                        fa, fb = lx - 58, lx - 22
+                        f_both = float(both_csum[fb] - both_csum[fa]) / float(fb - fa)
+                        f_rdg = float(ridge_csum[fb] - ridge_csum[fa]) / float(fb - fa)
+                        f_dst = float(dist_csum[fb] - dist_csum[fa]) / float(fb - fa)
+                        f_gy = float(int_gy_xcsum[fb] - int_gy_xcsum[fa]) / float(fb - fa)
+                        f_rgb = (bgr_xcsum[fb] - bgr_xcsum[fa]) / float(fb - fa)
+                        f_rgb_diff = max(
+                            abs(ib0 - float(f_rgb[0])),
+                            abs(ib1 - float(f_rgb[1])),
+                            abs(ib2 - float(f_rgb[2])),
+                        )
+                        if (
+                            f_both >= 0.72
+                            and f_rgb_diff <= 18.0
+                            and abs(f_gy - int_gy_in) <= 4.5
+                            and (f_rdg >= 0.45 or l_protr >= 12.0 or (eff_cfill >= 0.65 and f_dst >= 0.72))
+                        ):
+                            far_hit = True
+                    if near_hit or far_hit:
+                        cont_penalty *= 0.14 if far_hit else 0.25
+
+                if rx <= w - 27:
+                    ca, cb = rx + 11, rx + 25
+                    c_dst = float(dist_csum[cb] - dist_csum[ca]) / float(cb - ca)
+                    c_rdg = float(ridge_csum[cb] - ridge_csum[ca]) / float(cb - ca)
+                    near_hit = (eff_cfill >= 0.65 and c_dst >= 0.72) or (ridge_fill >= 0.65 and c_rdg >= 0.72)
+                    far_hit = False
+                    if not near_hit and rx <= w - 63:
+                        fa, fb = rx + 22, rx + 58
+                        f_both = float(both_csum[fb] - both_csum[fa]) / float(fb - fa)
+                        f_rdg = float(ridge_csum[fb] - ridge_csum[fa]) / float(fb - fa)
+                        f_dst = float(dist_csum[fb] - dist_csum[fa]) / float(fb - fa)
+                        f_gy = float(int_gy_xcsum[fb] - int_gy_xcsum[fa]) / float(fb - fa)
+                        f_rgb = (bgr_xcsum[fb] - bgr_xcsum[fa]) / float(fb - fa)
+                        f_rgb_diff = max(
+                            abs(ib0 - float(f_rgb[0])),
+                            abs(ib1 - float(f_rgb[1])),
+                            abs(ib2 - float(f_rgb[2])),
+                        )
+                        if (
+                            f_both >= 0.72
+                            and f_rgb_diff <= 18.0
+                            and abs(f_gy - int_gy_in) <= 4.5
+                            and (f_rdg >= 0.45 or r_protr >= 12.0 or (eff_cfill >= 0.65 and f_dst >= 0.72))
+                        ):
+                            far_hit = True
+                    if near_hit or far_hit:
+                        cont_penalty *= 0.14 if far_hit else 0.25
 
                 out_s0 = 0.0
                 out_s1 = 0.0
@@ -945,14 +1041,11 @@ def _detect_universal_bar(
                     rgb_contrast = 0.0
                     int_gy_out = 0.0
 
-                int_gy_in = float(int_gy_xcsum[in_b] - int_gy_xcsum[in_a]) / float(in_b - in_a)
                 smooth_bonus = 1.28 if (int_gy_out >= int_gy_in + 4.5 and int_gy_in <= 10.0) else 1.0
 
                 if ridge_fill < 0.25 and rgb_contrast < 18.0 and smooth_bonus <= 1.0 and eff_cfill < 0.62:
                     continue
 
-                l_protr = float(protr_max_4[lx])
-                r_protr = float(protr_max_4[rx])
                 # A real catch bar terminates at r0/r1 (at most ONE wall can have a fish crossing it).
                 # If BOTH walls continue strongly outside [r0..r1], this is a tall avatar/pillar sliced by a belt!
                 if local_locked is None and l_protr >= 26.0 and r_protr >= 26.0:
@@ -1028,7 +1121,7 @@ def _detect_universal_bar(
                         is_colored,
                         has_prog,
                     )
-                    best_band_stats = (wall_str, ab_str, bl_str, band_col_bgr)
+                    best_band_stats = (wall_str, ab_str, bl_str, band_col_bgr, col_int_gy)
 
     _eval_pairs(primary_pairs)
     if local_locked is not None and jitter_pairs:
@@ -1058,7 +1151,7 @@ def _detect_universal_bar(
         is_colored,
         has_prog,
     ) = best_cand
-    gx_col, above_gx, below_gx, band_col_rgb = best_band_stats
+    gx_col, above_gx, below_gx, band_col_rgb, col_int_gy_best = best_band_stats
 
     bar_w = float(bar_r - bar_l + 1)
     bar_c = 0.5 * (bar_l + bar_r)
@@ -1073,7 +1166,29 @@ def _detect_universal_bar(
         col_dark_rail = np.ones(w, dtype=bool)
     top_e_best = _get_row_mask(r0)
     bot_e_best = _get_row_mask(r1)
-    col_rail = col_dark_rail | (top_e_best & bot_e_best)
+    bg_diff_col = np.zeros(w, dtype=np.float32)
+    has_bg_ctx = False
+    if r0 >= 5:
+        ab_bg = np.mean(b16[max(0, r0 - 12) : r0 - 3], axis=0)
+        bg_diff_col = np.maximum(bg_diff_col, np.max(np.abs(band_col_rgb - ab_bg), axis=1))
+        has_bg_ctx = True
+    if r1 + 6 <= h:
+        bl_bg = np.mean(b16[r1 + 4 : min(h, r1 + 13)], axis=0)
+        bg_diff_col = np.maximum(bg_diff_col, np.max(np.abs(band_col_rgb - bl_bg), axis=1))
+        has_bg_ctx = True
+    if has_bg_ctx:
+        col_rail = (top_e_best & bot_e_best) | (
+            col_dark_rail
+            & (
+                top_e_best
+                | bot_e_best
+                | (bg_diff_col >= 12.0)
+                | ((col_int_gy_best >= 3.5) & (bg_diff_col >= 5.0))
+                | (col_int_gy_best >= 8.0)
+            )
+        )
+    else:
+        col_rail = col_dark_rail | (top_e_best & bot_e_best)
 
     tl_idx = bar_l
     gap_l = 0
@@ -1365,9 +1480,18 @@ def _detect_classic_bright_bar(
                 solid_fill = float(np.mean(sub_inner))
             else:
                 solid_fill = float(np.mean(sub_bm))
-            # Allow a narrow fish line cutting through the bar (up to ~14px)
+            # Allow a narrow fish line cutting through the bar (up to ~14px),
+            # but reject fragmented dashed white HUD text ("You just caught...", "Press (G)...")
+            sub_cols = bar_cols[bar_run[0] : bar_run[1] + 1]
+            n_white_segs = (
+                int(np.count_nonzero((~sub_cols[:-1]) & sub_cols[1:])) + (1 if sub_cols[0] else 0)
+                if sub_cols.size > 1
+                else (1 if sub_cols.size and sub_cols[0] else 0)
+            )
             fish_forgive = min(0.35, 14.0 / max(1.0, cand_w))
-            if (solid_fill + fish_forgive * 0.5) >= 0.48:
+            if (solid_fill + fish_forgive * 0.5) >= 0.48 and not (
+                n_white_segs >= 6 and solid_fill < 0.78
+            ):
                 bar_left = float(bar_run[0])
                 bar_right = float(bar_run[1])
                 bar_center = (bar_left + bar_right) * 0.5
@@ -1527,6 +1651,55 @@ def detect_minigame_bar(
             track_coverage=0.0,
         )
 
+    def _accept_unlocked_fallback(cand: Optional[BarDetection]) -> Optional[BarDetection]:
+        if cand is None or locked_band is None or cand.band_rows is None:
+            return cand
+        old_dh = max(1, locked_band[1] - locked_band[0])
+        new_dh = max(1, cand.band_rows[1] - cand.band_rows[0])
+        if abs(new_dh - old_dh) > max(8, int(round(old_dh * 0.25))):
+            return None
+        dy = abs(cand.band_rows[0] - locked_band[0])
+        if dy > 16 and prev_bar_width is not None and prev_bar_width > 6.0:
+            w_diff = abs(cand.bar_width - prev_bar_width) / prev_bar_width
+            if w_diff > 0.45:
+                return None
+        if dy > 45:
+            if prev_bar_width is None or prev_bar_width <= 6.0:
+                return None
+            w_diff = abs(cand.bar_width - prev_bar_width) / prev_bar_width
+            if w_diff > 0.30 or dy > 80:
+                return None
+        return cand
+
+    def _is_suspicious_locked(cand: BarDetection) -> bool:
+        if locked_band is None:
+            return False
+        if prev_bar_width is not None and prev_bar_width > 12.0:
+            if abs(cand.bar_width - prev_bar_width) / prev_bar_width > 0.25:
+                return True
+        if prev_bar_center is not None and cand.bar_center is not None:
+            if abs(cand.bar_center - prev_bar_center) > 160.0 and cand.track_coverage < 0.90:
+                return True
+        return False
+
+    def _prefer_unlocked_alt(locked_det: BarDetection, alt: Optional[BarDetection]) -> BarDetection:
+        if alt is None or prev_bar_width is None or prev_bar_width <= 12.0:
+            return locked_det
+        l_werr = abs(locked_det.bar_width - prev_bar_width) / prev_bar_width
+        a_werr = abs(alt.bar_width - prev_bar_width) / prev_bar_width
+        if a_werr <= 0.18 and a_werr < l_werr * 0.60:
+            return alt
+        if (
+            prev_bar_center is not None
+            and locked_det.bar_center is not None
+            and alt.bar_center is not None
+        ):
+            l_cerr = abs(locked_det.bar_center - prev_bar_center)
+            a_cerr = abs(alt.bar_center - prev_bar_center)
+            if a_werr <= 0.20 and a_cerr < l_cerr * 0.45 and l_cerr > 140.0:
+                return alt
+        return locked_det
+
     # Fast-path dispatch when already locked onto a custom/colored rod mid-reel:
     # Run universal structural/chromatic detector FIRST so white sparkles/QTE flashes NEVER hijack Stage 1!
     if locked_style in ("custom", "colored"):
@@ -1539,15 +1712,29 @@ def detect_minigame_bar(
             prev_track_bounds=prev_track_bounds,
         )
         if uni_det is not None:
+            if _is_suspicious_locked(uni_det):
+                alt_det = _accept_unlocked_fallback(
+                    _detect_universal_bar(
+                        frame_bgr,
+                        locked_band=None,
+                        prev_fish_x=prev_fish_x,
+                        prev_bar_center=prev_bar_center,
+                        prev_bar_width=prev_bar_width,
+                        prev_track_bounds=prev_track_bounds,
+                    )
+                )
+                return _prefer_unlocked_alt(uni_det, alt_det)
             return uni_det
         if locked_band is not None:
-            uni_det = _detect_universal_bar(
-                frame_bgr,
-                locked_band=None,
-                prev_fish_x=prev_fish_x,
-                prev_bar_center=prev_bar_center,
-                prev_bar_width=prev_bar_width,
-                prev_track_bounds=prev_track_bounds,
+            uni_det = _accept_unlocked_fallback(
+                _detect_universal_bar(
+                    frame_bgr,
+                    locked_band=None,
+                    prev_fish_x=prev_fish_x,
+                    prev_bar_center=prev_bar_center,
+                    prev_bar_width=prev_bar_width,
+                    prev_track_bounds=prev_track_bounds,
+                )
             )
             if uni_det is not None:
                 return uni_det
@@ -1592,6 +1779,7 @@ def detect_minigame_bar(
             prev_fish_x=prev_fish_x,
             prev_track_bounds=prev_track_bounds,
         )
+        classic_retry = _accept_unlocked_fallback(classic_retry)
         if classic_retry is not None:
             return classic_retry
 
@@ -1609,13 +1797,15 @@ def detect_minigame_bar(
             return uni_det
 
         if locked_band is not None:
-            uni_det = _detect_universal_bar(
-                frame_bgr,
-                locked_band=None,
-                prev_fish_x=prev_fish_x,
-                prev_bar_center=prev_bar_center,
-                prev_bar_width=prev_bar_width,
-                prev_track_bounds=prev_track_bounds,
+            uni_det = _accept_unlocked_fallback(
+                _detect_universal_bar(
+                    frame_bgr,
+                    locked_band=None,
+                    prev_fish_x=prev_fish_x,
+                    prev_bar_center=prev_bar_center,
+                    prev_bar_width=prev_bar_width,
+                    prev_track_bounds=prev_track_bounds,
+                )
             )
             if uni_det is not None:
                 return uni_det

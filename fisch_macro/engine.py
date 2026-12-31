@@ -1051,7 +1051,9 @@ class MacroEngine:
                     if det.bar_center is not None:
                         prev_bar_center = det.bar_center
                     if det.bar_width > 6.0:
-                        if prev_bar_width is None:
+                        if prev_bar_width is None or (
+                            (loop_start - start) < 0.8 and det.bar_width >= prev_bar_width * 1.45
+                        ):
                             prev_bar_width = det.bar_width
                         else:
                             # Smooth EMA adapts to dynamic-width rods while filtering 1-frame glitches
