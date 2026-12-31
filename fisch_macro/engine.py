@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Optional, Tuple
+import numpy as np
 
 from .capture import Capturer
 from .config import MacroConfig, Rect
@@ -134,6 +135,8 @@ class MacroEngine:
         self._shake_clicks: int = 0
         self._shake_blocked: int = 0
         self._shake_method: str = ""
+        self._pre_cast_shake_frame: Optional[np.ndarray] = None
+        self._session_blocked_spots: list[tuple[int, int]] = []
 
     def update_config(self, config: MacroConfig) -> None:
         with self._lock:
@@ -171,6 +174,8 @@ class MacroEngine:
             self._shake_clicks = 0
             self._shake_blocked = 0
             self._shake_method = ""
+            self._pre_cast_shake_frame = None
+            self._session_blocked_spots.clear()
             self._special_status = ""
             self._next_reel_is_rhythm = False
             self._seed_rhythm_highway = None
@@ -203,6 +208,8 @@ class MacroEngine:
             self._shake_clicks = 0
             self._shake_blocked = 0
             self._shake_method = ""
+            self._pre_cast_shake_frame = None
+            self._session_blocked_spots.clear()
             self._special_status = ""
             self._next_reel_is_rhythm = False
             self._seed_rhythm_highway = None
@@ -788,6 +795,14 @@ class MacroEngine:
         if not self._sleep_interruptible(0.03):
             return False
 
+        # Snapshot pre-cast Shake ROI so _stage_shake separates brand-new Shake buttons from
+        # preexisting white scenery (avatars, clouds, HUD, Lullaby glow) and avoids misclick cast-cancels.
+        try:
+            pre_shake = self._capturer.grab(cfg.shake_roi.to_rect(win_rect))
+            self._pre_cast_shake_frame = pre_shake.copy() if pre_shake is not None else None
+        except Exception:
+            self._pre_cast_shake_frame = None
+
         self._input.mouse_down()
         start = time.monotonic()
         try:
@@ -819,9 +834,12 @@ class MacroEngine:
         nav_only = mode == "navigation"
         auto_mode = mode == "auto"
 
+        blocked_spots: list[tuple[int, int]] = list(self._session_blocked_spots)
+        pre_cast_frame = self._pre_cast_shake_frame
+
         with self._lock:
             self._shake_clicks = 0
-            self._shake_blocked = 0
+            self._shake_blocked = len(blocked_spots)
             self._shake_method = "UI Nav" if nav_only else "Vision"
             self._set_state(MacroState.SHAKING, f"Shaking ({mode} mode)")
 
@@ -832,7 +850,6 @@ class MacroEngine:
         nav_resync_count = 0
         last_visual_hit = start
         shakes_clicked = 0
-        blocked_spots: list[tuple[int, int]] = []
         pending_click: Optional[tuple[int, int, int]] = None  # (rel_x, rel_y, initial_white_px)
         pending_retries = 0
         prev_shake_frame = None
@@ -840,10 +857,6 @@ class MacroEngine:
         rhythm_confirm = 0
         probe_tick = 0
         need_confirm = max(1, cfg.timing.bar_appear_confirm_frames)
-
-        # Fast first-cast check: if user forgot to equip their rod before pressing F3,
-        # no Shake button will ever appear — recover automatically after 4.5s instead of 14s.
-        first_cast_fast_check = (self._attempts == 1 and self._catches == 0 and not cfg.utilities.auto_equip_rod)
 
         def _enable_ui_nav(now_t: float) -> None:
             nonlocal nav_started_at, nav_resync_count
@@ -878,8 +891,25 @@ class MacroEngine:
         def _blacklist_spot(spot: tuple[int, int]) -> None:
             if len(blocked_spots) < 16:
                 blocked_spots.append(spot)
+                if len(self._session_blocked_spots) < 16:
+                    self._session_blocked_spots.append(spot)
                 with self._lock:
                     self._shake_blocked = len(blocked_spots)
+
+        def _is_safe_live_shake(sdet, live_scene: bool) -> bool:
+            if not sdet.found:
+                return False
+            if not live_scene:
+                return True
+            # On live Roblox frames, clicking anywhere outside the real Shake button cancels
+            # the cast by default in Fisch. Only click brand-new compact UI buttons that carry
+            # dark interior text/stroke ("Shake") — never static avatars or pure-white bobbers!
+            return (
+                sdet.newly_appeared
+                and sdet.has_text_contrast
+                and sdet.bbox_w >= 28
+                and sdet.bbox_h >= 14
+            )
 
         def _click_shake(frame_bgr, rel_x: int, rel_y: int, newly: bool, now_t: float) -> None:
             nonlocal pending_click, pending_retries, last_click_at, last_visual_hit
@@ -954,8 +984,16 @@ class MacroEngine:
                         _pulse_ui_nav(now)
                 else:
                     # Both "click" and "auto" modes scan visually and click the Shake button directly
-                    if now - last_click_at >= cfg.shake.click_delay_ms / 1000.0:
+                    # (once UI Nav backup takes over in "auto" mode, let it finish the cast cleanly)
+                    if (not self._ui_nav_active) and (
+                        now - last_click_at >= cfg.shake.click_delay_ms / 1000.0
+                    ):
                         shake_frame = self._capturer.grab(shake_rect)
+                        live_scene = (
+                            pre_cast_frame is not None
+                            and pre_cast_frame.shape == shake_frame.shape
+                            and not np.array_equal(pre_cast_frame, shake_frame)
+                        )
                         handled_this_tick = False
 
                         # 1. Verify whether the previously clicked spot actually vanished (real Shake)
@@ -972,9 +1010,6 @@ class MacroEngine:
                                 with self._lock:
                                     self._shake_clicks = shakes_clicked
                                     self._shake_method = "Vision"
-                                if self._ui_nav_active:
-                                    self._safe_tap_key(cfg.shake.ui_nav_key)
-                                    self._ui_nav_active = False
                             else:
                                 # Still bright at (px, py). First check if a brand-new Shake button
                                 # already popped up somewhere else on this frame!
@@ -984,26 +1019,28 @@ class MacroEngine:
                                     min_blob_pixels=cfg.shake.min_blob_pixels,
                                     exclude_points=blocked_spots + [(px, py)],
                                     prev_frame_bgr=prev_shake_frame,
+                                    baseline_frame_bgr=pre_cast_frame,
                                 )
-                                if probe.found and probe.newly_appeared:
+                                if _is_safe_live_shake(probe, live_scene) and probe.newly_appeared:
                                     _blacklist_spot((px, py))
                                     pending_click = None
                                     pending_retries = 0
                                     _click_shake(shake_frame, probe.rel_x, probe.rel_y, True, now)
                                     handled_this_tick = True
-                                elif pending_retries == 0 and not self._ui_nav_active:
-                                    # Retry once in case Roblox dropped a single click on a frame hitch
+                                elif pending_retries == 0 and not live_scene:
+                                    # Static mock retry; on live Roblox never retry an unvanished click
+                                    # so we never risk triggering Fisch's misclick cast-cancel rule.
                                     self._input.click_at(shake_rect.left + px, shake_rect.top + py)
                                     pending_retries = 1
                                     last_click_at = time.monotonic()
                                     handled_this_tick = True
                                 else:
-                                    # Persisted after retry -> static object, blacklist & scan same frame!
+                                    # Persisted -> static object, blacklist persistently & scan same frame!
                                     _blacklist_spot((px, py))
                                     pending_click = None
                                     pending_retries = 0
 
-                        # 2. Scan current frame (with motion-aware delta priority + static blacklist)
+                        # 2. Scan current frame (pre-cast baseline + motion delta + static blacklist)
                         if not handled_this_tick:
                             shake_det = detect_shake_button(
                                 shake_frame,
@@ -1011,41 +1048,24 @@ class MacroEngine:
                                 min_blob_pixels=cfg.shake.min_blob_pixels,
                                 exclude_points=blocked_spots if blocked_spots else None,
                                 prev_frame_bgr=prev_shake_frame,
+                                baseline_frame_bgr=pre_cast_frame,
                             )
-                            if shake_det.found:
-                                # If UI-Nav fallback is actively running, don't let an unverified static
-                                # click steal focus from UI Nav — only interrupt on a newly-spawned button!
-                                if (not self._ui_nav_active) or shake_det.newly_appeared:
-                                    _click_shake(
-                                        shake_frame,
-                                        shake_det.rel_x,
-                                        shake_det.rel_y,
-                                        shake_det.newly_appeared,
-                                        now,
-                                    )
+                            if _is_safe_live_shake(shake_det, live_scene):
+                                _click_shake(
+                                    shake_frame,
+                                    shake_det.rel_x,
+                                    shake_det.rel_y,
+                                    shake_det.newly_appeared,
+                                    now,
+                                )
 
                         prev_shake_frame = shake_frame
 
-                    # In "auto" mode, if no confirmed vanishing/new Shake button occurred for 1.0s, run UI Nav backup
-                    if auto_mode and (now - last_visual_hit) >= 1.0:
+                    # In "auto" mode, if no confirmed vanishing Shake hit occurred for 0.65s,
+                    # engage UI Navigation (\ -> Down -> Enter), which can NEVER misclick-cancel a cast.
+                    if auto_mode and (now - start) >= 0.25 and (now - last_visual_hit) >= 0.65:
                         _enable_ui_nav(now)
                         _pulse_ui_nav(now)
-
-                # Fast unequipped-rod recovery on first cast if nothing appeared at all
-                if (
-                    first_cast_fast_check
-                    and shakes_clicked == 0
-                    and (now - start) >= min(cfg.shake.timeout_s, 4.5)
-                    and cfg.shake.timeout_s >= 5.0
-                ):
-                    slot = cfg.utilities.rod_slot_key.strip() or "1"
-                    self._log(f"No shake detected on first cast — auto-equipping rod slot {slot} and recasting")
-                    if self._ui_nav_active:
-                        self._safe_tap_key(cfg.shake.ui_nav_key)
-                        self._ui_nav_active = False
-                    self._safe_tap_key(slot)
-                    self._sleep_interruptible(0.25)
-                    return False
 
                 time.sleep(0.015)
 

@@ -37,6 +37,10 @@ class ShakeDetection:
     rel_y: int = 0
     pixel_count: int = 0
     newly_appeared: bool = False
+    has_text_contrast: bool = False
+    preexisting_static: bool = False
+    bbox_w: int = 0
+    bbox_h: int = 0
 
 
 def color_mask_bgr(frame_bgr: np.ndarray, spec: ColorSpec) -> np.ndarray:
@@ -798,6 +802,27 @@ def _detect_universal_bar(
             strong_wall_xs = [wx for wx, wf, _ in walls if wf >= 0.48]
             hi_wall_xs = [wx for wx, wf, _ in walls if wf >= 0.58]
 
+            # Reject icons sitting inside a row of >=3 Roblox hotbar boxes (full or bottom-clipped):
+            # the enclosing hotbar slot walls continue solidly above r0 or below r1 with no progress bar below.
+            if local_locked is None and not has_prog and h > 80:
+                strict_ws = [wx for wx, wf, ws in walls if wf >= 0.80 and ws >= 20.0]
+                if len(strict_ws) >= 6:
+                    ab_slice = gx_rgb[max(0, r0 - 6) : max(1, r0 - 1)] if r0 >= 4 else None
+                    bl_slice = gx_rgb[min(h, r1 + 2) : min(h, r1 + 7)] if (r1 + 4) < h else None
+                    cont_ab = 0
+                    cont_bl = 0
+                    for wx in strict_ws:
+                        c0 = max(0, wx - 1)
+                        c1 = min(w - 1, wx + 2)
+                        if ab_slice is not None and ab_slice.shape[0] >= 3:
+                            if float(np.mean(np.max(ab_slice[:, c0:c1], axis=1) >= 14)) >= 0.60:
+                                cont_ab += 1
+                        if bl_slice is not None and bl_slice.shape[0] >= 3:
+                            if float(np.mean(np.max(bl_slice[:, c0:c1], axis=1) >= 14)) >= 0.60:
+                                cont_bl += 1
+                    if cont_ab >= 6 or cont_bl >= 6:
+                        continue
+
             if h > 80:
                 if dh <= 15:
                     height_factor = 0.30
@@ -1536,7 +1561,8 @@ def _detect_classic_bright_bar(
             bar_center = None
         elif detected_band is not None:
             r0, r1 = detected_band
-            if (r1 - r0 + 1) < 6:
+            band_span_h = r1 - r0 + 1
+            if band_span_h < 6:
                 bar_center = None
             else:
                 # Reject slices of huge vertical white avatars/clouds that continue solidly above/below band
@@ -1553,6 +1579,96 @@ def _detect_classic_bright_bar(
                     outside_white.append(float(np.mean((cmin_b >= 205) & (sat_b <= 42))))
                 if outside_white and max(outside_white) >= 0.62:
                     bar_center = None
+
+            # Verify dark track outside [bar_left..bar_right] is an actual bounded horizontal rail
+            # (not dark nighttime ocean matching track_mask or repeated Roblox hotbar boxes!)
+            if bar_center is not None and not full_height_calibrated:
+                has_top_ctx = r0 >= 4
+                has_bot_ctx = (r1 + 4) < height
+                if has_top_ctx or has_bot_ctx:
+                    in_r0 = r0 + 1 if band_span_h >= 8 else r0
+                    in_r1 = r1 - 1 if band_span_h >= 8 else r1
+                    band_col_bgr = np.mean(frame_bgr[in_r0 : in_r1 + 1].astype(np.float32), axis=0)
+
+                    top_ok = np.ones(width, dtype=bool)
+                    if has_top_ctx:
+                        ab_y0 = max(0, r0 - 8)
+                        ab_y1 = max(ab_y0 + 1, r0 - 2)
+                        above_col_bgr = np.mean(frame_bgr[ab_y0:ab_y1].astype(np.float32), axis=0)
+                        top_diff = _max3_absdiff(band_col_bgr, above_col_bgr)
+                        patch_t = frame_bgr[max(0, r0 - 2) : min(height, r0 + 3)].astype(np.float32)
+                        top_grad = (
+                            np.max(_max3_absdiff(patch_t[1:], patch_t[:-1]), axis=0)
+                            if patch_t.shape[0] >= 2
+                            else np.zeros(width, dtype=np.float32)
+                        )
+                        top_ok = (top_diff >= 9.0) | (top_grad >= 14.0)
+
+                    bot_ok = np.ones(width, dtype=bool)
+                    if has_bot_ctx:
+                        bl_y0 = min(height - 1, r1 + 3)
+                        bl_y1 = min(height, r1 + 9)
+                        below_col_bgr = np.mean(frame_bgr[bl_y0:bl_y1].astype(np.float32), axis=0)
+                        bot_diff = _max3_absdiff(band_col_bgr, below_col_bgr)
+                        patch_b = frame_bgr[max(0, r1 - 2) : min(height, r1 + 3)].astype(np.float32)
+                        bot_grad = (
+                            np.max(_max3_absdiff(patch_b[1:], patch_b[:-1]), axis=0)
+                            if patch_b.shape[0] >= 2
+                            else np.zeros(width, dtype=np.float32)
+                        )
+                        bot_ok = (bot_diff >= 9.0) | (bot_grad >= 14.0)
+
+                    bar_excl = np.zeros(width, dtype=bool)
+                    bar_excl[max(0, bx0 - 6) : min(width, bx1 + 7)] = True
+                    bordered_rail = track_cols & top_ok & bot_ok & (~bar_excl)
+                    verified_rail_cols = bordered_rail | bar_cols
+
+                    # Reject repeated square Roblox hotbar slots (e.g. Lullaby white icon in slot 1)
+                    if _is_hotbar_row_band(verified_rail_cols, band_span_h, width):
+                        bar_center = None
+                    else:
+                        # Tight gap bridges a fish needle (<=12px) without bridging hotbar slot gaps
+                        verified_gap = min(14, max(8, int(round(width * 0.012))))
+                        min_verified_w = max(int(round(bar_width * 1.12)), int(round(width * 0.28)))
+                        v_run = _largest_1d_run(
+                            verified_rail_cols, min_len=min_verified_w, max_gap=verified_gap
+                        )
+                        if (
+                            v_run is None
+                            or bar_left < v_run[0] - 4.0
+                            or bar_right > v_run[1] + 4.0
+                        ):
+                            bar_center = None
+                        else:
+                            rail_outside_px = int(
+                                np.count_nonzero(bordered_rail[v_run[0] : v_run[1] + 1])
+                            )
+                            if rail_outside_px < max(14, int(round(width * 0.05))):
+                                bar_center = None
+                            else:
+                                # Reject multi-slot touching hotbars (6+ full-height vertical dividers)
+                                band_f32 = frame_bgr[in_r0 : in_r1 + 1].astype(np.float32)
+                                if band_f32.shape[0] >= 4 and band_f32.shape[1] >= 4:
+                                    gx_b = _max3_absdiff(band_f32[:, 1:], band_f32[:, :-1])
+                                    wall_c = np.mean(gx_b >= 16.0, axis=0) >= 0.60
+                                    sub_wall = wall_c[v_run[0] : min(wall_c.size, v_run[1] + 1)]
+                                    if _count_interior_wall_clusters(sub_wall, min_sep=20) >= 7:
+                                        bar_center = None
+                                if bar_center is not None:
+                                    new_tl = float(v_run[0])
+                                    new_tr = float(v_run[1])
+                                    if prev_track_bounds is not None:
+                                        ptl, ptr = prev_track_bounds
+                                        if abs(new_tl - ptl) <= 35.0:
+                                            new_tl = 0.25 * new_tl + 0.75 * ptl
+                                        if abs(new_tr - ptr) <= 35.0:
+                                            new_tr = 0.25 * new_tr + 0.75 * ptr
+                                    track_left = new_tl
+                                    track_right = new_tr
+                                    track_width = max(bar_width, track_right - track_left + 1.0)
+                                    rail_cols = np.zeros(width, dtype=bool)
+                                    rail_cols[v_run[0] : v_run[1] + 1] = True
+                                    track_coverage = float(np.mean(verified_rail_cols))
 
     bar_ratio = 0.0
     if bar_center is not None and bar_width > 0.0:
@@ -1862,6 +1978,7 @@ def detect_shake_button(
     exclude_points: Optional[list[Tuple[int, int]]] = None,
     exclude_radius: int = 38,
     prev_frame_bgr: Optional[np.ndarray] = None,
+    baseline_frame_bgr: Optional[np.ndarray] = None,
 ) -> ShakeDetection:
     """
     Locate the Fisch Shake UI button inside the Shake ROI.
@@ -1869,13 +1986,13 @@ def detect_shake_button(
     blacklisted static spots (e.g. white avatars/rocks that didn't disappear when clicked),
     rejects giant uniform sky/cloud sheets, prioritizes compact button blobs with dark
     interior text ('Shake'), and gives a strong priority boost to newly-appeared buttons
-    when `prev_frame_bgr` is supplied.
+    relative to `prev_frame_bgr` and/or pre-cast `baseline_frame_bgr`.
     """
     if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 4 or frame_bgr.shape[1] < 4:
         return ShakeDetection(found=False)
 
     h, w = frame_bgr.shape[:2]
-    cmax = np.max(frame_bgr, axis=2)
+    cmax = _max3(frame_bgr)
 
     # Calibrated color OR crisp bright-neutral button fill (tolerates night/cave/aurora shading)
     mask = _shake_white_mask(frame_bgr, shake_color)
@@ -1885,6 +2002,11 @@ def detect_shake_button(
     if prev_frame_bgr is not None and prev_frame_bgr.shape == frame_bgr.shape:
         prev_white = _shake_white_mask(prev_frame_bgr, shake_color)
         new_mask = mask & (~prev_white)
+
+    # Optional pre-cast baseline mask: separates brand-new post-cast UI from preexisting white scenery
+    base_white: Optional[np.ndarray] = None
+    if baseline_frame_bgr is not None and baseline_frame_bgr.shape == frame_bgr.shape:
+        base_white = _shake_white_mask(baseline_frame_bgr, shake_color)
 
     # Mask out previously blacklisted static background spots (avatars, rocks, HUD icons)
     if exclude_points:
@@ -1933,6 +2055,10 @@ def detect_shake_button(
     best_score = -1.0
     best_cell: Optional[Tuple[int, int]] = None
     best_newly = False
+    best_has_text = False
+    best_preexisting = False
+    best_bw = 0
+    best_bh = 0
 
     for gy_i, gx_i in zip(cand_ys.tolist(), cand_xs.tolist()):
         ny0, ny1 = max(0, gy_i - 2), min(gh, gy_i + 3)
@@ -1977,9 +2103,10 @@ def detect_shake_button(
         in_x0, in_x1 = wx0 + int(sub_xs.min()), wx0 + int(sub_xs.max()) + 1
         interior_dark = int(np.count_nonzero(dark_mask[in_y0:in_y1, in_x0:in_x1]))
         interior_dark_frac = float(interior_dark) / bbox_area
+        has_text = 0.015 <= interior_dark_frac <= 0.48
 
         capped_white = min(loc_white, cell_area * 5.0)
-        text_bonus = 3.0 if (0.02 <= interior_dark_frac <= 0.45) else (1.4 if (0.01 <= loc_dark / loc_area <= 0.45) else 0.8)
+        text_bonus = 3.5 if has_text else (1.35 if (0.01 <= loc_dark / loc_area <= 0.45) else 0.70)
         shape_bonus = 1.35 if (0.65 <= aspect <= 4.5 and fill_density >= 0.35) else 1.0
         is_newly = False
         motion_bonus = 1.0
@@ -1988,11 +2115,23 @@ def detect_shake_button(
             if loc_new >= max(10.0, loc_white * 0.35):
                 motion_bonus = 2.6
                 is_newly = True
+        if base_white is not None:
+            sub_base = base_white[wy0:wy1, wx0:wx1]
+            base_new_px = int(np.count_nonzero(sub_w & (~sub_base)))
+            base_new_frac = float(base_new_px) / float(max(1, sub_ys.size))
+            if base_new_frac >= 0.45:
+                motion_bonus = max(motion_bonus, 4.5)
+                is_newly = True
+        is_preexisting = base_white is not None and not is_newly
         score = capped_white * text_bonus * shape_bonus * motion_bonus
         if score > best_score:
             best_score = score
             best_cell = (gy_i, gx_i)
             best_newly = is_newly
+            best_has_text = has_text
+            best_preexisting = is_preexisting
+            best_bw = bw
+            best_bh = bh
 
     if best_cell is None:
         return ShakeDetection(found=False, pixel_count=total_hits)
@@ -2020,6 +2159,10 @@ def detect_shake_button(
         rel_y=rel_y,
         pixel_count=local_count,
         newly_appeared=best_newly,
+        has_text_contrast=best_has_text,
+        preexisting_static=best_preexisting,
+        bbox_w=best_bw,
+        bbox_h=best_bh,
     )
 
 

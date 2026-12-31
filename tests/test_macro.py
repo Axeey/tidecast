@@ -2612,6 +2612,233 @@ class TestSpecialRodMinigames(unittest.TestCase):
         self.assertAlmostEqual(click_pos[1], expected_y, delta=6)
 
 
+class TestLullabyShakeCastCancelProof(unittest.TestCase):
+    def test_shake_button_lullaby_pill_and_hotbar_inside_reel_roi_rejected(self) -> None:
+        """White Shake buttons, Lullaby white HUD pills, and selected white-icon hotbar slots must NEVER trigger detect_minigame_bar."""
+        colors = VisionColors()
+
+        def _scene(bg: tuple[int, int, int]) -> np.ndarray:
+            f = np.zeros((216, 1382, 3), dtype=np.uint8)
+            f[:, :] = bg
+            return f
+
+        # 1. White Shake buttons of various sizes over dark ocean
+        for bw, bh in ((95, 40), (140, 52), (180, 60), (220, 70)):
+            f = _scene((48, 36, 24))
+            f[80 : 80 + bh, 620 : 620 + bw] = (255, 255, 255)
+            f[80 + bh // 3 : 80 + (2 * bh) // 3, 640 : 620 + bw - 20 : 5] = (30, 30, 35)
+            det = detect_minigame_bar(f, colors)
+            self.assertFalse(det.active, f"False positive on {bw}x{bh} Shake button: {det}")
+
+        # 2. White Lullaby HUD pill over dark ocean
+        f_pill = _scene((48, 36, 24))
+        f_pill[140:176, 520:860] = (245, 245, 245)
+        f_pill[150:166, 580:800:8] = (25, 25, 30)
+        self.assertFalse(detect_minigame_bar(f_pill, colors).active)
+
+        # 3. Full & bottom-clipped Roblox hotbars with bright white Lullaby icon selected in slot 1
+        for bg in ((48, 36, 24), (165, 110, 45)):
+            for clipped in (False, True):
+                f_hb = _scene(bg)
+                y0 = 168 if clipped else 155
+                y1 = 216 if clipped else 210
+                for i in range(6):
+                    x0 = 420 + i * 86
+                    f_hb[y0:y1, x0 : x0 + 74] = (32, 32, 36)
+                    border = (220, 220, 220) if i == 0 else (90, 90, 95)
+                    f_hb[y0 : y0 + 2, x0 : x0 + 74] = border
+                    if not clipped:
+                        f_hb[y1 - 2 : y1, x0 : x0 + 74] = border
+                    f_hb[y0:y1, x0 : x0 + 2] = border
+                    f_hb[y0:y1, x0 + 72 : x0 + 74] = border
+                f_hb[y0 + 8 : min(y1 - 4, y0 + 44), 434:480] = (245, 245, 245)
+                det_hb = detect_minigame_bar(f_hb, colors)
+                self.assertFalse(
+                    det_hb.active,
+                    f"False positive on hotbar (bg={bg}, clipped={clipped}): {det_hb}",
+                )
+
+        # 4. Real wide Lullaby/classic bar over dark night ocean must STILL lock cleanly with true rail width
+        f_real = _scene((48, 36, 24))
+        f_real[80:108, 290:1090] = (34, 34, 38)
+        f_real[80:82, 290:1090] = (145, 145, 155)
+        f_real[106:108, 290:1090] = (145, 145, 155)
+        f_real[82:106, 520:840] = (242, 242, 242)
+        f_real[80:108, 690:698] = (28, 28, 32)
+        det_real = detect_minigame_bar(f_real, colors)
+        self.assertTrue(det_real.active)
+        self.assertAlmostEqual(det_real.track_width, 800.0, delta=12.0)
+        self.assertAlmostEqual(det_real.bar_center, 679.5, delta=4.0)
+        self.assertAlmostEqual(det_real.fish_x, 693.5, delta=4.0)
+
+    def test_lullaby_shake_cast_cancel_proof_simulation(self) -> None:
+        """
+        Simulate Fisch's exact cast-cancel rule on Lullaby Rod:
+        - Animated dark ocean + static white avatar + selected white Lullaby hotbar slot
+        - Pure-white Lullaby bobber splash appears after cast
+        - Real Shake buttons spawn INSIDE reel_roi
+        - ANY click_at outside the active Shake button cancels the cast immediately!
+        Engine must produce 0 misclicks, never skip Shake, complete both shakes, and catch the fish.
+        """
+        from fisch_macro.profiles import BUILTIN_PROFILES
+
+        cfg = MacroConfig()
+        BUILTIN_PROFILES["Lullaby Rod (Metronome)"].apply_to(cfg)
+        self.assertGreaterEqual(cfg.cast.post_cast_delay_ms, 700)
+        cfg.cast.hold_ms = 30
+        cfg.cast.jitter_ms = 0
+        cfg.cast.post_cast_delay_ms = 20
+        cfg.shake.click_delay_ms = 25
+        cfg.shake.nav_delay_ms = 30
+        cfg.shake.timeout_s = 3.0
+        cfg.timing.bar_appear_confirm_frames = 2
+        cfg.timing.bar_lost_timeout_ms = 70
+        cfg.timing.cooldown_ms = 30
+        cfg.utilities.auto_equip_rod = False
+
+        win = Rect(0, 0, 1920, 1080)
+        shake_rect = cfg.shake_roi.to_rect(win)
+        reel_rect = cfg.reel_roi.to_rect(win)
+
+        # Two Shake button screen boxes — the first spawns RIGHT INSIDE reel_roi!
+        shake_boxes_abs = [
+            (860, 820, 1000, 872),  # Inside both shake_roi (y=130..907) and reel_roi (y=778..994)!
+            (520, 420, 660, 472),
+        ]
+
+        class RealFischLullabySim:
+            def __init__(self, drv_ref: MockInputDriver) -> None:
+                self.drv = drv_ref
+                self.tick = 0
+                self.cast_released = False
+                self.cast_canceled = False
+                self.valid_shakes = 0
+                self.reel_ticks = 0
+                self.seen_events = 0
+                self.ui_nav_on = False
+                self.misclicks: list[tuple[int, int]] = []
+
+            def get_primary_screen_rect(self) -> Rect:
+                return win
+
+            def _sync_events(self) -> None:
+                evs = self.drv.events[self.seen_events :]
+                self.seen_events = len(self.drv.events)
+                for ev in evs:
+                    kind = ev[0]
+                    if kind == "mouse_up" and not self.cast_released:
+                        self.cast_released = True
+                    elif kind == "tap_key" and ev[1] == "\\":
+                        self.ui_nav_on = not self.ui_nav_on
+                    elif kind == "tap_key" and ev[1] == "enter" and self.ui_nav_on:
+                        if self.cast_released and not self.cast_canceled and self.valid_shakes < len(shake_boxes_abs):
+                            self.valid_shakes += 1
+                    elif kind == "click_at":
+                        if self.cast_released and not self.cast_canceled and self.valid_shakes < len(shake_boxes_abs):
+                            cx, cy = ev[1], ev[2]
+                            x0, y0, x1, y1 = shake_boxes_abs[self.valid_shakes]
+                            if x0 <= cx <= x1 and y0 <= cy <= y1:
+                                self.valid_shakes += 1
+                            else:
+                                self.cast_canceled = True
+                                self.misclicks.append((cx, cy))
+
+            def grab(self, rect: Rect) -> np.ndarray:
+                self._sync_events()
+                self.tick += 1
+                # Animated dark ocean (changes subtly every frame -> live_scene=True)
+                wave = (self.tick * 3) % 10
+                frame = np.zeros((rect.height, rect.width, 3), dtype=np.uint8)
+                frame[:, :] = (44 + wave, 34 + wave // 2, 24)
+
+                # Static white avatar shirt + dark belt in upper-left of screen (abs x=220..330, y=240..330)
+                def _fill_abs(ax0: int, ay0: int, ax1: int, ay1: int, bgr: tuple[int, int, int], step_x: int = 1) -> None:
+                    lx0 = max(0, ax0 - rect.left)
+                    ly0 = max(0, ay0 - rect.top)
+                    lx1 = min(rect.width, ax1 - rect.left)
+                    ly1 = min(rect.height, ay1 - rect.top)
+                    if lx1 > lx0 and ly1 > ly0:
+                        frame[ly0:ly1, lx0:lx1:step_x] = bgr
+
+                _fill_abs(220, 240, 330, 330, (250, 250, 250))
+                _fill_abs(235, 278, 315, 290, (28, 28, 32))
+
+                # Selected white Lullaby Rod icon in Roblox hotbar at bottom of reel_roi (y=948..994)
+                for i in range(6):
+                    hx0 = 640 + i * 86
+                    _fill_abs(hx0, 948, hx0 + 74, 994, (32, 32, 36))
+                    bcol = (220, 220, 220) if i == 0 else (90, 90, 95)
+                    _fill_abs(hx0, 948, hx0 + 74, 950, bcol)
+                    _fill_abs(hx0, 948, hx0 + 2, 994, bcol)
+                    _fill_abs(hx0 + 72, 948, hx0 + 74, 994, bcol)
+                _fill_abs(654, 956, 700, 988, (245, 245, 245))
+
+                if self.cast_released and not self.cast_canceled:
+                    # Pure-white Lullaby #ffffff bobber splash in center water (NO dark text!)
+                    _fill_abs(940, 490, 984, 526, (255, 255, 255))
+
+                    if self.valid_shakes < len(shake_boxes_abs):
+                        # Active "Shake" button (white pill with dark "Shake" letters)
+                        sx0, sy0, sx1, sy1 = shake_boxes_abs[self.valid_shakes]
+                        _fill_abs(sx0, sy0, sx1, sy1, (255, 255, 255))
+                        _fill_abs(sx0 + 22, sy0 + 18, sx1 - 22, sy1 - 18, (25, 25, 30), step_x=5)
+                    elif self.reel_ticks < 8:
+                        # Bite triggered! Show real Lullaby reeling bar inside reel_roi
+                        if rect == reel_rect:
+                            self.reel_ticks += 1
+                        _fill_abs(560, 860, 1360, 888, (34, 34, 38))
+                        _fill_abs(560, 860, 1360, 862, (150, 150, 160))
+                        _fill_abs(560, 886, 1360, 888, (150, 150, 160))
+                        _fill_abs(790, 862, 1110, 886, (242, 242, 242))
+                        _fill_abs(955, 860, 963, 888, (28, 28, 32))
+                return frame
+
+            def close(self) -> None:
+                pass
+
+        drv = MockInputDriver(window_rect=win, focused=True)
+        cap = RealFischLullabySim(drv)
+        engine = MacroEngine(cfg, cap, drv)
+        engine.start()
+        try:
+            deadline = time.monotonic() + 2.5
+            while engine.snapshot().catches < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            snap = engine.snapshot()
+            self.assertFalse(cap.cast_canceled, f"Misclick canceled cast! misclicks={cap.misclicks}")
+            self.assertEqual(cap.valid_shakes, len(shake_boxes_abs), "Shake stage must complete all Shake buttons")
+            self.assertGreaterEqual(snap.catches, 1, f"Expected catch after Shake->Reel, snap={snap}")
+            self.assertNotIn(("tap_key", "1"), drv.events, "Must never tap slot 1 and unequip held Lullaby Rod")
+        finally:
+            engine.stop()
+
+    def test_shake_never_unequips_rod_and_engages_ui_nav_backup(self) -> None:
+        """When auto_equip_rod=False and no Shake button is visible yet, engine must engage UI Nav backup without tapping slot '1'."""
+        cfg = MacroConfig()
+        cfg.utilities.auto_equip_rod = False
+        cfg.utilities.rod_slot_key = "1"
+        cfg.cast.hold_ms = 25
+        cfg.cast.jitter_ms = 0
+        cfg.cast.post_cast_delay_ms = 10
+        cfg.shake.mode = "auto"
+        cfg.shake.nav_delay_ms = 40
+        cfg.shake.timeout_s = 6.0
+
+        cap = SyntheticCapturer(cfg.colors)
+        drv = MockInputDriver(focused=True)
+        engine = MacroEngine(cfg, cap, drv)
+        engine.start()
+        try:
+            deadline = time.monotonic() + 2.2
+            while ("tap_key", "enter") not in drv.events and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertIn(("tap_key", "\\"), drv.events, "Auto mode should activate UI Nav backup within ~0.65s")
+            self.assertIn(("tap_key", "enter"), drv.events, "UI Nav backup should pulse Enter to hit Shake safely")
+            self.assertNotIn(("tap_key", "1"), drv.events, "Must never unequip already-held rod by tapping slot 1")
+        finally:
+            engine.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
 
