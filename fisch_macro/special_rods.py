@@ -23,8 +23,8 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
-from .config import Rect, SpecialRodParams
-from .vision import BarDetection
+from .config import CustomActionTrigger, Rect, SpecialRodParams
+from .vision import BarDetection, color_mask_bgr
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +106,7 @@ class PreControlResult:
 
     target_fish_x: Optional[float] = None  # reel_rect X override (None = use standard det.fish_x)
     fire_special_key: bool = False
+    fire_lullaby_click: bool = False  # Independent M1 beat click when Reel Input == Space
     click_screen_pos: Optional[Tuple[int, int]] = None
     status_badge: str = ""
     log_event: str = ""
@@ -406,6 +407,11 @@ class LullabyMetronomeTracker:
         self._pendulum_x: Optional[float] = None
         self._pendulum_vx: float = 0.0
         self._pendulum_hits: int = 0
+        # Tideline-inspired dual-patch rolling-median fallback (left/right outer lit zones)
+        self._patch_hist: List[List[np.ndarray]] = [[], []]
+        self._patch_over: List[bool] = [False, False]
+        self._patch_accum_s: float = 0.0
+        self._elapsed_s: float = 0.0
 
     def reset(self) -> None:
         self._bg_luma = None
@@ -416,8 +422,77 @@ class LullabyMetronomeTracker:
         self._pendulum_x = None
         self._pendulum_vx = 0.0
         self._pendulum_hits = 0
+        self._patch_hist = [[], []]
+        self._patch_over = [False, False]
+        self._patch_accum_s = 0.0
+        self._elapsed_s = 0.0
 
-    def update(self, upper_bgr: np.ndarray, dt: float) -> MetronomeState:
+    def _update_dual_patch_fallback(
+        self,
+        upper_bgr: np.ndarray,
+        dt: float,
+        bar_height: Optional[int],
+    ) -> Optional[MetronomeState]:
+        """
+        Tideline-inspired dual-patch rolling-median detector for Lullaby's left/right outer
+        lit beat blocks at (center ± 3.2*bar_h, bottom - 0.45*bar_h). Activates only as a
+        fallback when primary white-block + pendulum segmentation hasn't locked.
+        """
+        h, w = upper_bgr.shape[:2]
+        tall = max(14, min(64, int(bar_height) if bar_height is not None and bar_height > 0 else int(round(h * 0.22))))
+        size = max(4, int(round(0.6 * tall)))
+        half = size // 2
+        cy = max(half, min(h - half - 1, h - max(6, int(round(0.45 * tall)))))
+        cx_mid = w * 0.5
+
+        self._patch_accum_s += dt
+        sample_now = self._patch_accum_s >= 0.075
+        if sample_now:
+            self._patch_accum_s = 0.0
+
+        triggered_idx = -1
+        for i, side in enumerate((-1.0, 1.0)):
+            cx = int(round(cx_mid + side * 3.2 * tall))
+            x0 = max(0, min(w - size, cx - half))
+            y0 = max(0, min(h - size, cy - half))
+            patch = upper_bgr[y0 : y0 + size, x0 : x0 + size].astype(np.int16)
+            hist = self._patch_hist[i]
+            if len(hist) >= 8 and hist[0].shape == patch.shape:
+                usual = np.median(np.stack(hist, axis=0), axis=0)
+                diff_max = np.max(np.abs(patch - usual), axis=2)
+                changed = float(np.mean(diff_max > 50.0))
+                if changed > 0.20 and not self._patch_over[i]:
+                    self._patch_over[i] = True
+                    triggered_idx = 10 + i
+                elif changed < 0.08:
+                    self._patch_over[i] = False
+            if sample_now:
+                if hist and hist[0].shape != patch.shape:
+                    hist.clear()
+                hist.append(patch)
+                if len(hist) > 30:
+                    del hist[:-30]
+
+        if triggered_idx >= 0:
+            return MetronomeState(
+                active=True,
+                on_beat=True,
+                zone_index=triggered_idx,
+            )
+        if len(self._patch_hist[0]) >= 8:
+            return MetronomeState(
+                active=True,
+                on_beat=any(self._patch_over),
+                zone_index=10 if self._patch_over[0] else (11 if self._patch_over[1] else -1),
+            )
+        return None
+
+    def update(
+        self,
+        upper_bgr: np.ndarray,
+        dt: float,
+        bar_height: Optional[int] = None,
+    ) -> MetronomeState:
         if upper_bgr is None or upper_bgr.size == 0:
             return MetronomeState(active=False)
         h, w = upper_bgr.shape[:2]
@@ -425,8 +500,12 @@ class LullabyMetronomeTracker:
             return MetronomeState(active=False)
 
         dt = max(1e-3, min(dt, 0.12))
+        self._elapsed_s += dt
         luma, sat = _bgr_to_luma_sat(upper_bgr)
         self._frames += 1
+
+        # Always feed the lightweight dual-patch fallback history so it's warm if primary misses
+        patch_state = self._update_dual_patch_fallback(upper_bgr, dt, bar_height)
 
         if self._bg_luma is None or self._bg_luma.shape != luma.shape:
             self._bg_luma = luma.copy()
@@ -489,6 +568,8 @@ class LullabyMetronomeTracker:
 
         if self._band_rows is None or not self._beat_zones:
             self._prev_luma = luma.copy()
+            if patch_state is not None and self._elapsed_s >= 0.75:
+                return patch_state
             return MetronomeState(active=False)
 
         # 2. Track swinging pendulum via temporal motion inside & slightly around the metronome band
@@ -540,6 +621,8 @@ class LullabyMetronomeTracker:
             self._pendulum_x = max(0.0, min(float(w - 1), self._pendulum_x + self._pendulum_vx * dt))
 
         if self._pendulum_x is None or self._pendulum_hits < 2:
+            if patch_state is not None and patch_state.on_beat and self._elapsed_s >= 0.75:
+                return patch_state
             return MetronomeState(
                 active=False,
                 beat_zones=tuple(self._beat_zones),
@@ -1839,6 +1922,53 @@ class TranquilityRhythmSolver:
 # 9. Unified Coordinator (instantiated per catch inside MacroEngine._stage_reel)
 # ---------------------------------------------------------------------------
 
+class CustomTriggerRunner:
+    """
+    Edge-triggered Spot + Color action runner (inspired by Tideline's Action Triggers, upgraded
+    with normalized window coordinates so triggers stay aligned if Roblox moves/resizes).
+    """
+
+    def __init__(self, triggers: List[CustomActionTrigger]) -> None:
+        self._triggers: List[Tuple[int, CustomActionTrigger]] = [
+            (idx, t) for idx, t in enumerate(triggers or []) if t.configured
+        ]
+        self._armed: dict[int, bool] = {idx: True for idx, _ in self._triggers}
+        self.fires: int = 0
+
+    def has_configured(self) -> bool:
+        return bool(self._triggers)
+
+    def reset(self) -> None:
+        self._armed = {idx: True for idx, _ in self._triggers}
+        self.fires = 0
+
+    def step(self, capturer, win_rect: Rect) -> List[Tuple[str, str]]:
+        """
+        Check each configured 7x7 spot against its target color.
+        Returns [(key_or_click, label), ...] for every trigger that newly activated on this frame.
+        """
+        if not self._triggers:
+            return []
+        fired: List[Tuple[str, str]] = []
+        for idx, trig in self._triggers:
+            px = win_rect.left + int(round(trig.x * win_rect.width))
+            py = win_rect.top + int(round(trig.y * win_rect.height))
+            patch_rect = Rect(left=px - 3, top=py - 3, width=7, height=7)
+            try:
+                patch = capturer.grab(patch_rect)
+            except Exception:
+                continue
+            if patch is None or patch.ndim != 3 or patch.size == 0:
+                continue
+            seen = int(np.count_nonzero(color_mask_bgr(patch, trig.color_spec))) >= 6
+            if seen and self._armed.get(idx, True):
+                label = trig.name.strip() or f"Trigger #{idx + 1}"
+                fired.append((trig.key.strip().lower(), label))
+                self.fires += 1
+            self._armed[idx] = not seen
+        return fired
+
+
 class SpecialRodCoordinator:
     """
     Coordinates all special-rod screen-vision solvers for a single catch without
@@ -1856,11 +1986,18 @@ class SpecialRodCoordinator:
         }
     )
 
-    def __init__(self, params: SpecialRodParams, win_rect: Rect, reel_rect: Rect) -> None:
+    def __init__(
+        self,
+        params: SpecialRodParams,
+        win_rect: Rect,
+        reel_rect: Rect,
+        reel_input: str = "Mouse",
+    ) -> None:
         self.params = params
         self.win_rect = win_rect
         self.reel_rect = reel_rect
         self.mode = params.rod_mode
+        self.reel_input = "Space" if str(reel_input).strip().lower() == "space" else "Mouse"
         self._frame_idx: int = 0
         self._latched_upper_rect: Optional[Rect] = None
 
@@ -1868,6 +2005,9 @@ class SpecialRodCoordinator:
         self._lullaby_tracker: Optional[LullabyMetronomeTracker] = None
         self._lullaby_gate: Optional[LullabyBeatGate] = None
         self._lullaby_state: MetronomeState = MetronomeState(active=False)
+        self._lullaby_space_zone: int = -1
+        self._lullaby_space_latched: bool = False
+        self._lullaby_space_hits: int = 0
         self._center_qte: Optional[CenterTimingQTESolver] = None
         self._vinyl_qte: Optional[RadialVinylQTESolver] = None
         self._zone_solver: Optional[TrackZoneInterceptSolver] = None
@@ -1875,6 +2015,7 @@ class SpecialRodCoordinator:
         self._remembrance_solver: Optional[RemembranceTargetSolver] = None
         self._dred_solver: Optional[DREDTargetSolver] = None
         self._zodiac_solver: Optional[ZodiacWheelSolver] = None
+        self._custom_triggers = CustomTriggerRunner(params.custom_triggers)
 
         # Charge-release & active-ability timers
         self._continuous_hold_s: float = 0.0
@@ -1903,6 +2044,12 @@ class SpecialRodCoordinator:
             self._dred_solver = DREDTargetSolver()
         if self.mode == "Stellarwave":
             self._zodiac_solver = ZodiacWheelSolver()
+
+    def has_custom_triggers(self) -> bool:
+        return self._custom_triggers.has_configured()
+
+    def check_custom_triggers(self, capturer, win_rect: Rect) -> List[Tuple[str, str]]:
+        return self._custom_triggers.step(capturer, win_rect)
 
     def needs_upper_capture(self) -> bool:
         """Whether this frame should grab the upper watchband directly above `reel_rect`."""
@@ -1955,13 +2102,36 @@ class SpecialRodCoordinator:
         self._frame_idx += 1
         target_x: Optional[float] = None
         fire_key = False
+        fire_lullaby_click = False
         click_pos: Optional[Tuple[int, int]] = None
         badge = ""
         log_event = ""
 
         # 1. Lullaby metronome tracking
         if self._lullaby_tracker is not None and upper_bgr is not None:
-            self._lullaby_state = self._lullaby_tracker.update(upper_bgr, dt)
+            bh_hint = (
+                (det.band_rows[1] - det.band_rows[0] + 1)
+                if det.band_rows is not None
+                else None
+            )
+            self._lullaby_state = self._lullaby_tracker.update(upper_bgr, dt, bar_height=bh_hint)
+            if self.reel_input == "Space":
+                # In Space-steering mode, steer bar freely via Space and click M1 independently on beats!
+                if self._lullaby_state.active:
+                    if not self._lullaby_state.on_beat:
+                        self._lullaby_space_latched = False
+                    else:
+                        if (
+                            not self._lullaby_space_latched
+                            or self._lullaby_state.zone_index != self._lullaby_space_zone
+                        ):
+                            self._lullaby_space_latched = True
+                            self._lullaby_space_zone = self._lullaby_state.zone_index
+                            self._lullaby_space_hits += 1
+                            fire_lullaby_click = True
+                    badge = f"Lullaby Space · {self._lullaby_space_hits} beats"
+                else:
+                    badge = "Lullaby Space · Scanning"
 
         # 2. Multi-fish target solvers (Remembrance / D.R.E.D.)
         if self._remembrance_solver is not None:
@@ -2045,6 +2215,7 @@ class SpecialRodCoordinator:
         return PreControlResult(
             target_fish_x=target_x,
             fire_special_key=fire_key,
+            fire_lullaby_click=fire_lullaby_click,
             click_screen_pos=click_pos,
             status_badge=badge,
             log_event=log_event,
@@ -2060,8 +2231,14 @@ class SpecialRodCoordinator:
         auto_inverted: bool = False,
     ) -> PostControlResult:
         """Apply post-PD gates (Lullaby zero-miss beat gate, Charge-release pulse, inversion badge)."""
-        # 1. Lullaby zero-miss metronome beat gate
+        # 1. Lullaby zero-miss metronome beat gate (Mouse steering mode; Space mode steers freely!)
         if self._lullaby_gate is not None:
+            if self.reel_input == "Space":
+                return PostControlResult(
+                    hold_left_mouse=pd_want_hold,
+                    overridden=False,
+                    status_badge=f"Lullaby Space · {self._lullaby_space_hits} beats",
+                )
             return self._lullaby_gate.decide(
                 pd_want_hold=pd_want_hold,
                 currently_holding=currently_holding,

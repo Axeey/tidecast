@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import os
 import queue
 import sys
 import threading
@@ -26,9 +27,11 @@ from ..config import (
     RHYTHM_KEY_PRESETS,
     SPECIAL_ROD_MODES,
     ColorSpec,
+    CustomActionTrigger,
     MacroConfig,
     Rect,
     RelativeROI,
+    is_safe_roblox_server_url,
     save_config,
 )
 from ..engine import MacroEngine, MacroState, TelemetrySnapshot
@@ -42,7 +45,12 @@ from ..updater import (
     download_and_apply,
     relaunch_app,
 )
-from ..vision import detect_minigame_bar, detect_shake_button
+from ..vision import (
+    detect_minigame_bar,
+    detect_progress_bar_fill,
+    detect_shake_button,
+    render_detection_diagnostic,
+)
 from ..webhook import DiscordWebhookNotifier
 from .calibrator import ColorEyedropperOverlay, PointPickerOverlay, ROISelectorOverlay
 from .icons import render_brand_mark, render_line_icon
@@ -145,6 +153,13 @@ class MacroApp:
         self._cal_color_swatches: dict[str, tk.Canvas] = {}
         self._cal_color_vars: dict[str, tk.StringVar] = {}
         self._pref_slider_vars: dict[str, tk.StringVar] = {}
+        self._trigger_rows: list[dict] = []
+        self._detect_test_busy: bool = False
+        self._reel_input_var = tk.StringVar(
+            value=self.config.pd.reel_input
+            if self.config.pd.reel_input in ("Mouse", "Space")
+            else "Mouse"
+        )
         self._delay_var = tk.StringVar(value="2.5")
 
         self._build_layout()
@@ -732,16 +747,43 @@ class MacroApp:
                 cap, text=keycap, bg="#171922", fg=TEXT, font=("Consolas", 9, "bold"), width=6
             ).pack(padx=8, pady=3)
 
-        # Subtle live tracker status footer at bottom of right card
+        # Quick Reel Input selector + one-click Test Detection diagnostic snapshot
         self._hairline(right_card)
+        ri_row = tk.Frame(right_card, bg=BG_CARD)
+        ri_row.pack(fill="x", padx=18, pady=(8, 4))
+        tk.Label(ri_row, text="Reel input", bg=BG_CARD, fg=TEXT_SUB, font=("Segoe UI", 9, "bold")).pack(side="left")
+        self._dropdown(
+            ri_row,
+            ["Mouse", "Space"],
+            self._reel_input_var,
+            command=self._on_reel_input_change,
+            width=98,
+        ).pack(side="right")
+
+        det_btn_wrap = tk.Frame(right_card, bg=BG_CARD)
+        det_btn_wrap.pack(fill="x", padx=18, pady=(4, 6))
+        self._test_det_btn = self._action_btn(
+            det_btn_wrap,
+            "Test Detection  ·  PNG",
+            command=self._run_detection_test_now,
+            bg=ACCENT_TINT,
+            hover="#261F3D",
+            fg=ACCENT,
+            border=ACCENT_BORDER,
+            width=190,
+            height=30,
+        )
+        self._test_det_btn.pack(fill="x")
+
+        # Subtle live tracker status footer at bottom of right card
         self._sess_live_bar_var = tk.StringVar(value="Tracker: Standby · 0 FPS")
         tk.Label(
             right_card,
             textvariable=self._sess_live_bar_var,
             bg=BG_CARD,
             fg=TEXT_DIM,
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=18, pady=(10, 12))
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", padx=18, pady=(2, 10))
 
     @staticmethod
     def _describe_shake_mode(label: str) -> str:
@@ -1079,12 +1121,116 @@ class MacroApp:
                 w.bind("<Enter>", lambda _e, fn=_card_hover: fn(True))
                 w.bind("<Leave>", lambda _e, fn=_card_hover: fn(False))
 
+        # Private Server Auto-Reconnect Card (launches Roblox private server link if Roblox closes)
+        self._reconnect_url_var = tk.StringVar(value=u.private_server_url)
+        self._reconnect_sec_var = tk.StringVar(value=str(u.reconnect_after_s))
+        rec_valid = is_safe_roblox_server_url(u.private_server_url)
+        self._reconnect_card = self._card(page, border="#352B57" if rec_valid else BORDER)
+        self._reconnect_card.pack(fill="x", pady=(6, 4))
+
+        rec_hdr = tk.Frame(self._reconnect_card, bg=BG_CARD)
+        rec_hdr.pack(fill="x", padx=14, pady=(11, 8))
+        rec_ic = ImageTk.PhotoImage(
+            render_line_icon("shield", 36, CYAN, BG_CARD, box_bg_hex="#171920", box_border_hex="#232630")
+        )
+        self._img_refs.append(rec_ic)
+        tk.Label(rec_hdr, image=rec_ic, bg=BG_CARD, bd=0).pack(side="left", padx=(0, 14))
+
+        self._reconnect_pill = self._card(
+            rec_hdr,
+            bg=ACCENT_TINT if rec_valid else "#15161D",
+            border=ACCENT_BORDER if rec_valid else "#242630",
+            radius=10,
+        )
+        self._reconnect_pill.pack(side="right", padx=(12, 2))
+        self._reconnect_status_var = tk.StringVar(value="• Active" if rec_valid else "• Off")
+        self._reconnect_status_lbl = tk.Label(
+            self._reconnect_pill,
+            textvariable=self._reconnect_status_var,
+            bg=ACCENT_TINT if rec_valid else "#15161D",
+            fg=ACCENT if rec_valid else TEXT_DIM,
+            font=("Segoe UI", 9, "bold"),
+        )
+        self._reconnect_status_lbl.pack(padx=9, pady=2)
+
+        rec_mid = tk.Frame(rec_hdr, bg=BG_CARD)
+        rec_mid.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            rec_mid, text="Private Server Auto-Reconnect", bg=BG_CARD, fg=TEXT, font=("Segoe UI", 11, "bold"), anchor="w"
+        ).pack(anchor="w")
+        tk.Label(
+            rec_mid,
+            text="Automatically relaunches your Roblox private server URL if Roblox disconnects or closes.",
+            bg=BG_CARD,
+            fg=TEXT_DIM,
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=460,
+        ).pack(anchor="w", pady=(1, 0))
+
+        tk.Frame(self._reconnect_card, height=1, bg=DIVIDER).pack(fill="x", padx=14, pady=(0, 10))
+        rec_in = tk.Frame(self._reconnect_card, bg=BG_CARD)
+        rec_in.pack(fill="x", padx=64, pady=(0, 12))
+        self._reconnect_url_entry = self._entry(
+            rec_in, None, width=290, placeholder="https://www.roblox.com/games/... or roblox://..."
+        )
+        if u.private_server_url:
+            self._reconnect_url_entry.insert(0, u.private_server_url)
+        self._reconnect_url_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self._reconnect_url_entry.bind("<FocusOut>", lambda _e: self._on_reconnect_change())
+        self._reconnect_url_entry.bind("<Return>", lambda _e: self._on_reconnect_change(save_log=True))
+
+        tk.Label(rec_in, text="After (s)", bg=BG_CARD, fg=TEXT_SUB, font=("Segoe UI", 9)).pack(side="left")
+        rec_sec_e = self._entry(rec_in, self._reconnect_sec_var, width=48)
+        rec_sec_e.pack(side="left", padx=(6, 10))
+        rec_sec_e.bind("<FocusOut>", lambda _e: self._on_reconnect_change())
+        rec_sec_e.bind("<Return>", lambda _e: self._on_reconnect_change(save_log=True))
+
+        rec_save_btn = self._action_btn(
+            rec_in, "Save", command=lambda: None, bg=BG_SURFACE, hover=BG_SURFACE_HOVER, fg=TEXT, border=BORDER, width=68, height=28
+        )
+        rec_save_btn.configure(command=lambda b=rec_save_btn: self._save_reconnect_with_feedback(b))
+        rec_save_btn.pack(side="right")
+
+        self._refresh_reconnect_badge()
         self._refresh_extra_active_badge()
+
+    def _on_reconnect_change(self, save_log: bool = False) -> None:
+        self._refresh_reconnect_badge()
+        self._refresh_extra_active_badge()
+        if save_log:
+            self._apply_and_save()
+        else:
+            self._save_config_quiet()
+
+    def _save_reconnect_with_feedback(self, btn) -> None:
+        self._refresh_reconnect_badge()
+        self._refresh_extra_active_badge()
+        self._save_with_feedback(btn)
+
+    def _refresh_reconnect_badge(self) -> None:
+        if not hasattr(self, "_reconnect_url_entry"):
+            return
+        url = self._reconnect_url_entry.get().strip()
+        if not url:
+            txt, fg, bg, bd, card_bd = "• Off", TEXT_DIM, "#15161D", "#242630", BORDER
+        elif is_safe_roblox_server_url(url):
+            txt, fg, bg, bd, card_bd = "• Active", ACCENT, ACCENT_TINT, ACCENT_BORDER, "#352B57"
+        else:
+            txt, fg, bg, bd, card_bd = "• Roblox URL only", ROSE, "#23161E", "#5C2B3D", "#5C2B3D"
+        self._reconnect_status_var.set(txt)
+        self._reconnect_status_lbl.configure(fg=fg, bg=bg)
+        if HAS_CTK:
+            self._reconnect_pill.configure(fg_color=bg, border_color=bd)
+            self._reconnect_card.configure(border_color=card_bd)
 
     def _refresh_extra_active_badge(self) -> None:
         if not hasattr(self, "_extra_count_var"):
             return
         active_n = sum(1 for bv in self._extra_bool_vars.values() if bv.get())
+        if hasattr(self, "_reconnect_url_entry") and is_safe_roblox_server_url(self._reconnect_url_entry.get().strip()):
+            active_n += 1
         self._extra_count_var.set(f"● {active_n} active" if active_n > 0 else "0 active")
         bg = ACCENT_TINT if active_n > 0 else BG_CARD
         bd = ACCENT_BORDER if active_n > 0 else BORDER
@@ -1641,6 +1787,24 @@ class MacroApp:
 
         tk.Frame(pd_card, height=1, bg=DIVIDER).pack(fill="x", padx=16, pady=(6, 8))
 
+        ri_pref_row = tk.Frame(pd_card, bg=BG_CARD)
+        ri_pref_row.pack(fill="x", padx=16, pady=(0, 8))
+        tk.Label(ri_pref_row, text="Reel input:", bg=BG_CARD, fg=TEXT_SUB, font=("Segoe UI", 9)).pack(side="left")
+        self._dropdown(
+            ri_pref_row,
+            ["Mouse", "Space"],
+            self._reel_input_var,
+            command=self._on_reel_input_change,
+            width=116,
+        ).pack(side="left", padx=(8, 12))
+        tk.Label(
+            ri_pref_row,
+            text="Space leaves M1 free for Lullaby beat clicks & custom click triggers",
+            bg=BG_CARD,
+            fg=TEXT_DIM,
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+
         sw_grid = tk.Frame(pd_card, bg=BG_CARD)
         sw_grid.pack(fill="x", padx=16, pady=(0, 11))
         sw_grid.grid_columnconfigure((0, 1), weight=1, uniform="sw")
@@ -1648,13 +1812,17 @@ class MacroApp:
         self._focus_var = tk.BooleanVar(value=self.config.require_window_focus)
         self._invert_dir_var = tk.BooleanVar(value=self.config.pd.invert_direction)
         self._corner_fail_var = tk.BooleanVar(value=self.config.utilities.corner_failsafe_enabled)
+        self._progress_verify_var = tk.BooleanVar(value=self.config.utilities.progress_catch_verify)
         self._switch(sw_grid, "Adaptive bar-width scaling", self._adaptive_bar_var, command=self._save_config_quiet).grid(row=0, column=0, sticky="w", pady=3)
         self._switch(sw_grid, "Pause when Roblox unfocused", self._focus_var, command=self._save_config_quiet).grid(row=0, column=1, sticky="w", pady=3)
         self._switch(sw_grid, "Invert reel direction", self._invert_dir_var, command=self._save_config_quiet).grid(row=1, column=0, sticky="w", pady=3)
         self._switch(sw_grid, "Top-left corner panic stop", self._corner_fail_var, command=self._save_config_quiet).grid(row=1, column=1, sticky="w", pady=3)
+        self._switch(sw_grid, "Verify catch via progress bar", self._progress_verify_var, command=self._save_config_quiet).grid(row=2, column=0, sticky="w", pady=3)
 
         # Card 1B: Special Rod Minigames (Lullaby, Tranquility 4K, Black Fairy, Dreambreaker, Record Breaker, etc.)
         sr = self.config.special_rods
+        while len(sr.custom_triggers) < 4:
+            sr.custom_triggers.append(CustomActionTrigger())
         sr_card = self._card(page)
         sr_card.pack(fill="x", pady=(0, 10))
         tk.Label(
@@ -1705,7 +1873,7 @@ class MacroApp:
         tk.Frame(sr_card, height=1, bg=DIVIDER).pack(fill="x", padx=16, pady=(2, 8))
 
         sr_grid = tk.Frame(sr_card, bg=BG_CARD)
-        sr_grid.pack(fill="x", padx=16, pady=(0, 11))
+        sr_grid.pack(fill="x", padx=16, pady=(0, 8))
         sr_grid.grid_columnconfigure((0, 1), weight=1, uniform="srsw")
         self._sr_auto_invert_var = tk.BooleanVar(value=sr.auto_invert_detect)
         self._sr_auto_rhythm_var = tk.BooleanVar(value=sr.auto_rhythm_detect)
@@ -1720,6 +1888,93 @@ class MacroApp:
         self._switch(sr_grid, "Tranquility Upscroll mode", self._sr_upscroll_var, command=self._save_config_quiet).grid(row=1, column=1, sticky="w", pady=3)
         self._switch(sr_grid, "Lullaby strict 0-miss gate", self._sr_lullaby_strict_var, command=self._save_config_quiet).grid(row=2, column=0, sticky="w", pady=3)
         self._switch(sr_grid, "Lullaby auto-tap fresh beats", self._sr_lullaby_tap_var, command=self._save_config_quiet).grid(row=2, column=1, sticky="w", pady=3)
+
+        # Custom Spot + Color Action Triggers (4 slots, normalized window coords, fires key or "click")
+        tk.Frame(sr_card, height=1, bg=DIVIDER).pack(fill="x", padx=16, pady=(4, 8))
+        trig_hdr = tk.Frame(sr_card, bg=BG_CARD)
+        trig_hdr.pack(fill="x", padx=16, pady=(0, 6))
+        tk.Label(
+            trig_hdr,
+            text="CUSTOM ACTION TRIGGERS (SPOT + COLOR)",
+            bg=BG_CARD,
+            fg=TEXT_DIM,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            trig_hdr,
+            text="Fires key or 'click' once when spot matches color",
+            bg=BG_CARD,
+            fg=TEXT_DIM,
+            font=("Segoe UI", 8),
+        ).pack(side="right")
+
+        self._trigger_rows = []
+        for idx in range(4):
+            trig = sr.custom_triggers[idx]
+            trow = tk.Frame(sr_card, bg=BG_CARD)
+            trow.pack(fill="x", padx=16, pady=(2, 5 if idx < 3 else 11))
+
+            sw_hex = trig.hex if trig.has_color else "#181920"
+            if HAS_CTK:
+                sw = ctk.CTkFrame(
+                    trow, width=18, height=18, fg_color=sw_hex, border_color="#343847", border_width=1, corner_radius=5
+                )
+                sw.pack_propagate(False)
+            else:
+                sw = tk.Canvas(trow, width=16, height=16, bg=sw_hex, highlightthickness=1, highlightbackground=BORDER)
+            sw.pack(side="left", padx=(0, 8))
+
+            name_e = self._entry(trow, None, width=116, placeholder=f"Slot {idx + 1} label")
+            if trig.name:
+                name_e.insert(0, trig.name)
+            name_e.pack(side="left", padx=(0, 6))
+            name_e.bind("<FocusOut>", lambda _e: self._save_config_quiet())
+
+            key_e = self._entry(trow, None, width=68, placeholder="e / click")
+            if trig.key:
+                key_e.insert(0, trig.key)
+            key_e.pack(side="left", padx=(0, 8))
+            key_e.bind("<FocusOut>", lambda _e: self._save_config_quiet())
+
+            spot_var = tk.StringVar(
+                value=(f"({trig.x:.2f},{trig.y:.2f}) {trig.hex}" if (trig.has_color and trig.x >= 0.0) else "Spot not set")
+            )
+            tk.Label(trow, textvariable=spot_var, bg=BG_CARD, fg=TEXT_DIM, font=("Consolas", 8), anchor="w").pack(
+                side="left", fill="x", expand=True, padx=(0, 6)
+            )
+
+            self._action_btn(
+                trow,
+                "×",
+                command=lambda i=idx: self._clear_trigger_slot(i),
+                bg=BG_WELL,
+                hover="#2B1620",
+                fg=TEXT_SUB,
+                border=BORDER,
+                width=28,
+                height=26,
+            ).pack(side="right", padx=(5, 0))
+
+            self._action_btn(
+                trow,
+                "Pick Spot",
+                command=lambda i=idx: self._start_trigger_pick(i),
+                bg=BG_SURFACE,
+                hover=BG_SURFACE_HOVER,
+                fg=ACCENT,
+                border=BORDER,
+                width=78,
+                height=26,
+            ).pack(side="right")
+
+            self._trigger_rows.append(
+                {
+                    "swatch": sw,
+                    "name_entry": name_e,
+                    "key_entry": key_e,
+                    "spot_var": spot_var,
+                }
+            )
 
         # Card 2: Discord Webhook + Target Window
         wh_card = self._card(page)
@@ -1936,6 +2191,13 @@ class MacroApp:
         )
         self._apply_and_save()
 
+    def _on_reel_input_change(self, val: str) -> None:
+        cleaned = "Space" if str(val).strip().lower() == "space" else "Mouse"
+        self._reel_input_var.set(cleaned)
+        self.config.pd.reel_input = cleaned
+        self._apply_and_save()
+        self.push_log(f"Reel input set to {cleaned}")
+
     def _set_overlay_enabled(self, enabled: bool) -> None:
         self.config.overlay.enabled = enabled
         self.config.show_overlay = enabled
@@ -1989,6 +2251,10 @@ class MacroApp:
             self._rod_mode_var.set(self.config.special_rods.rod_mode)
             if hasattr(self, "_rod_mode_sub_var"):
                 self._rod_mode_sub_var.set(self._describe_rod_mode(self.config.special_rods.rod_mode))
+        if hasattr(self, "_reel_input_var"):
+            self._reel_input_var.set(
+                self.config.pd.reel_input if self.config.pd.reel_input in ("Mouse", "Space") else "Mouse"
+            )
         self._tracking_style_var.set(prof.pd.tracking_method)
         self._cast_mode_var.set("Visual Perfect" if prof.cast.use_visual_meter else "Timed")
         if prof.shake.mode == "auto":
@@ -2167,15 +2433,22 @@ class MacroApp:
             self.overlay.show()
 
     def _test_vision_now(self) -> None:
-        """Grab one snapshot of reel_roi right now and verify whether tidecast locks onto the bar."""
+        """Grab one snapshot of reel_roi right now, verify lock, and save debug_detection.png."""
         win_rect = self.input_driver.get_window_rect(self.config.window_title)
         source_label = self.config.window_title if win_rect is not None else "Primary monitor"
         if win_rect is None:
             win_rect = self.capturer.get_primary_screen_rect()
         roi_rect = self.config.reel_roi.to_rect(win_rect)
+        out_path = str(self.config_path.parent / "debug_detection.png")
         try:
             frame = self.capturer.grab(roi_rect)
             det = detect_minigame_bar(frame, self.config.colors)
+            prog = (
+                detect_progress_bar_fill(frame, det.band_rows, det.track_left, det.track_right)
+                if det.active
+                else None
+            )
+            render_detection_diagnostic(frame, det, out_path=out_path, progress=prog)
         except Exception as exc:
             self._cal_hero_title_var.set("●  Capture Error")
             self._cal_hero_title_lbl.configure(fg=ROSE)
@@ -2194,14 +2467,15 @@ class MacroApp:
             else:
                 tier = "Balanced Rod"
             fish_str = f"Fish x={det.fish_x:.0f}" if det.fish_x is not None else "Fish pending"
+            prog_str = f" · Prog {int(round(prog * 100))}%" if prog is not None else ""
             self._cal_hero_title_var.set(f"●  Vision Locked · {tier} ({pct}% bar)")
             self._cal_hero_title_lbl.configure(fg=GREEN)
             if HAS_CTK and hasattr(self, "_cal_hero_card"):
                 self._cal_hero_card.configure(border_color="#24593C")
             self._cal_hero_sub_var.set(
-                f"{source_label} · {fish_str} · Bar [{det.bar_left:.0f}..{det.bar_right:.0f}] ({det.bar_width:.0f}px) · Ready to track."
+                f"{source_label} · {fish_str} · Bar [{det.bar_left:.0f}..{det.bar_right:.0f}]{prog_str} · Saved debug_detection.png"
             )
-            self.push_log(f"Test Vision LOCKED: {tier} ({pct}%), {fish_str}, bar={det.bar_width:.0f}px")
+            self.push_log(f"Test Vision LOCKED: {tier} ({pct}%), {fish_str}{prog_str} -> {out_path}")
         else:
             self._cal_hero_title_var.set("●  Vision Ready · No Minigame Bar Visible")
             self._cal_hero_title_lbl.configure(fg=AMBER)
@@ -2211,6 +2485,75 @@ class MacroApp:
                 f"Checked {source_label} ({roi_rect.width}×{roi_rect.height}px ROI). Start reeling a fish in Roblox, then click Test Vision."
             )
             self.push_log(f"Test Vision: no active bar found in {source_label} ROI ({roi_rect.width}x{roi_rect.height})")
+
+    def _run_detection_test_now(self) -> None:
+        """Countdown 3s so the user can focus Roblox, capture a diagnostic PNG, and report lock status."""
+        if self._detect_test_busy:
+            return
+        self._detect_test_busy = True
+        self._apply_ui_to_config()
+        out_path = str(self.config_path.parent / "debug_detection.png")
+        try:
+            self.input_driver.focus_window(self.config.window_title)
+        except Exception:
+            pass
+
+        def _tick(rem: int) -> None:
+            if rem > 0:
+                if hasattr(self, "_test_det_btn"):
+                    try:
+                        self._test_det_btn.configure(text=f"Scanning in {rem}s…")
+                    except Exception:
+                        pass
+                self._sess_live_bar_var.set(f"Test Detection: switch to Roblox ({rem}s)…")
+                self.root.after(1000, lambda r=rem - 1: _tick(r))
+                return
+
+            if hasattr(self, "_test_det_btn"):
+                try:
+                    self._test_det_btn.configure(text="Capturing…")
+                except Exception:
+                    pass
+
+            def _worker() -> None:
+                try:
+                    det, summary, saved_path = self.engine.run_detection_test(out_path)
+                    err_txt = ""
+                except Exception as exc:
+                    det, summary, saved_path, err_txt = None, "", out_path, str(exc)
+
+                def _done() -> None:
+                    self._detect_test_busy = False
+                    if hasattr(self, "_test_det_btn"):
+                        try:
+                            self._test_det_btn.configure(text="Test Detection  ·  PNG")
+                        except Exception:
+                            pass
+                    if err_txt:
+                        self._sess_live_bar_var.set(f"Test error: {err_txt[:28]}")
+                        self.push_log(f"Test Detection error: {err_txt}")
+                        return
+                    short = summary if len(summary) <= 36 else summary[:35] + "…"
+                    self._sess_live_bar_var.set(short)
+                    self.push_log(f"Saved diagnostic snapshot: {saved_path}")
+                    if det is not None and det.active and hasattr(self, "_cal_hero_title_var"):
+                        self._cal_hero_title_var.set("●  Diagnostic Locked · debug_detection.png")
+                        self._cal_hero_title_lbl.configure(fg=GREEN)
+                        self._cal_hero_sub_var.set(summary)
+                    if sys.platform == "win32" and hasattr(os, "startfile"):
+                        try:
+                            os.startfile(saved_path)
+                        except Exception:
+                            pass
+
+                try:
+                    self.root.after(0, _done)
+                except Exception:
+                    self._detect_test_busy = False
+
+            threading.Thread(target=_worker, name="DetectionTest", daemon=True).start()
+
+        _tick(3)
 
     def _test_shake_now(self) -> None:
         """Grab one snapshot of shake_roi right now and verify whether tidecast locates the Shake button."""
@@ -2368,6 +2711,92 @@ class MacroApp:
 
         self.root.after(delay_ms, _launch)
 
+    def _refresh_trigger_row(self, idx: int) -> None:
+        if idx < 0 or idx >= len(self._trigger_rows):
+            return
+        sr = self.config.special_rods
+        while len(sr.custom_triggers) <= idx:
+            sr.custom_triggers.append(CustomActionTrigger())
+        trig = sr.custom_triggers[idx]
+        row = self._trigger_rows[idx]
+        sw = row["swatch"]
+        sw_hex = trig.hex if trig.has_color else "#181920"
+        if HAS_CTK:
+            sw.configure(fg_color=sw_hex)
+        else:
+            sw.configure(bg=sw_hex)
+        if trig.has_color and 0.0 <= trig.x <= 1.0 and 0.0 <= trig.y <= 1.0:
+            row["spot_var"].set(f"({trig.x:.2f},{trig.y:.2f}) {trig.hex}")
+        else:
+            row["spot_var"].set("Spot not set")
+
+    def _clear_trigger_slot(self, idx: int) -> None:
+        sr = self.config.special_rods
+        while len(sr.custom_triggers) <= idx:
+            sr.custom_triggers.append(CustomActionTrigger())
+        sr.custom_triggers[idx] = CustomActionTrigger()
+        if idx < len(self._trigger_rows):
+            row = self._trigger_rows[idx]
+            row["name_entry"].delete(0, "end")
+            row["key_entry"].delete(0, "end")
+            self._refresh_trigger_row(idx)
+        self.engine.update_config(self.config)
+        save_config(self.config, self.config_path)
+        self.push_log(f"Cleared custom trigger slot #{idx + 1}")
+
+    def _start_trigger_pick(self, idx: int) -> None:
+        delay_ms = self._get_capture_delay_ms()
+        label = f"Trigger #{idx + 1} Spot & Color"
+        self.push_log(f"Freezing screen for {label} in {delay_ms / 1000:.1f}s — focusing {self.config.window_title}...")
+        was_overlay_visible = self._prepare_capture_overlay()
+
+        def _launch():
+            win_rect = self.input_driver.get_window_rect(self.config.window_title)
+            if win_rect is None:
+                win_rect = self.capturer.get_primary_screen_rect()
+
+            def _on_spot(abs_x: int, abs_y: int, spec: ColorSpec):
+                rx = round(max(0.0, min(1.0, (abs_x - win_rect.left) / max(1, win_rect.width))), 4)
+                ry = round(max(0.0, min(1.0, (abs_y - win_rect.top) / max(1, win_rect.height))), 4)
+                sr = self.config.special_rods
+                while len(sr.custom_triggers) <= idx:
+                    sr.custom_triggers.append(CustomActionTrigger())
+                trig = sr.custom_triggers[idx]
+                trig.x = rx
+                trig.y = ry
+                trig.r = spec.r
+                trig.g = spec.g
+                trig.b = spec.b
+                trig.has_color = True
+                if idx < len(self._trigger_rows):
+                    trig.name = self._trigger_rows[idx]["name_entry"].get().strip()
+                    trig.key = self._trigger_rows[idx]["key_entry"].get().strip()
+                    self._refresh_trigger_row(idx)
+                self.engine.update_config(self.config)
+                save_config(self.config, self.config_path)
+                self.push_log(f"Picked {label}: ({rx:.3f}, {ry:.3f}) {spec.hex}")
+                self._restore_after_capture(was_overlay_visible)
+
+            def _on_cancel():
+                self.push_log(f"Canceled {label} pick.")
+                self._restore_after_capture(was_overlay_visible)
+
+            try:
+                ColorEyedropperOverlay(
+                    self.root,
+                    self.capturer,
+                    label,
+                    28,
+                    None,
+                    on_cancel=_on_cancel,
+                    on_picked_spot=_on_spot,
+                )
+            except Exception as exc:
+                self.push_log(f"Spot & Color picker error: {exc}")
+                self._restore_after_capture(was_overlay_visible)
+
+        self.root.after(delay_ms, _launch)
+
     def _reset_defaults(self) -> None:
         if not messagebox.askyesno("Reset Calibration", "Reset all ROIs and colors to defaults?"):
             return
@@ -2437,6 +2866,9 @@ class MacroApp:
         self.config.pd.edge_clamp_ratio = round(float(self._edge_clamp_var.get()), 4)
         self.config.pd.adaptive_bar_scaling = bool(self._adaptive_bar_var.get())
         self.config.pd.invert_direction = bool(self._invert_dir_var.get())
+        if hasattr(self, "_reel_input_var"):
+            ri = self._reel_input_var.get().strip().lower()
+            self.config.pd.reel_input = "Space" if ri == "space" else "Mouse"
         self.config.cast.hold_ms = int(round(self._cast_hold_var.get()))
         if hasattr(self, "_shake_delay_var"):
             self.config.shake.click_delay_ms = int(round(self._shake_delay_var.get()))
@@ -2453,6 +2885,12 @@ class MacroApp:
         u.anti_afk_enabled = bool(self._anti_afk_var.get())
         u.anti_afk_interval_min = self._safe_int(self._afk_min_var.get(), 12, 1, 18)
         u.corner_failsafe_enabled = bool(self._corner_fail_var.get())
+        if hasattr(self, "_progress_verify_var"):
+            u.progress_catch_verify = bool(self._progress_verify_var.get())
+        if hasattr(self, "_reconnect_url_entry"):
+            u.private_server_url = self._reconnect_url_entry.get().strip()
+        if hasattr(self, "_reconnect_sec_var"):
+            u.reconnect_after_s = self._safe_int(self._reconnect_sec_var.get(), 30, 5, 3600)
 
         u.auto_totem_enabled = bool(self._auto_totem_var.get())
         u.totem_schedule = self._totem_sched_var.get().strip() or "2:15"
@@ -2497,6 +2935,12 @@ class MacroApp:
             sr.lullaby_strict_zero_miss = bool(self._sr_lullaby_strict_var.get())
             sr.lullaby_auto_tap_beats = bool(self._sr_lullaby_tap_var.get())
             sr.rhythm_upscroll = bool(self._sr_upscroll_var.get())
+        if self._trigger_rows:
+            while len(sr.custom_triggers) < len(self._trigger_rows):
+                sr.custom_triggers.append(CustomActionTrigger())
+            for idx, row in enumerate(self._trigger_rows):
+                sr.custom_triggers[idx].name = row["name_entry"].get().strip()
+                sr.custom_triggers[idx].key = row["key_entry"].get().strip()
 
         self.engine.update_config(self.config)
 
@@ -2786,18 +3230,29 @@ class MacroApp:
             else:
                 eff = self.config.pd.tracking_method.upper()
             self._active_prof_tag_var.set(eff)
-        if snap.state == MacroState.SHAKING:
-            m_tag = snap.shake_method or "Vision"
-            self._sess_live_bar_var.set(
-                f"Shake: {snap.shake_clicks} hits · {m_tag}"
-                + (f" · {snap.shake_blocked} skip" if snap.shake_blocked > 0 else "")
-            )
-        elif snap.state == MacroState.REELING and snap.special_status:
-            self._sess_live_bar_var.set(f"{snap.special_status[:26]} · {snap.fps:0.0f} FPS")
-        else:
-            self._sess_live_bar_var.set(
-                f"Tracker: {state_pretty} · {snap.fps:0.0f} FPS" + (" · M1" if snap.mouse_down else "")
-            )
+        if not self._detect_test_busy:
+            if snap.state == MacroState.SHAKING:
+                m_tag = snap.shake_method or "Vision"
+                self._sess_live_bar_var.set(
+                    f"Shake: {snap.shake_clicks} hits · {m_tag}"
+                    + (f" · {snap.shake_blocked} skip" if snap.shake_blocked > 0 else "")
+                )
+            elif snap.state == MacroState.REELING and snap.special_status:
+                prog_tag = f" · {int(round(snap.progress_pct * 100))}%" if snap.progress_pct is not None else ""
+                self._sess_live_bar_var.set(f"{snap.special_status[:22]}{prog_tag} · {snap.fps:0.0f} FPS")
+            elif snap.state == MacroState.REELING and snap.progress_pct is not None:
+                inp_tag = "Space" if self.config.pd.reel_input.strip().lower() == "space" else "M1"
+                holding = snap.decision.hold_mouse if snap.decision is not None else snap.mouse_down
+                self._sess_live_bar_var.set(
+                    f"Prog {int(round(snap.progress_pct * 100))}% · {snap.fps:0.0f} FPS"
+                    + (f" · {inp_tag}" if holding else "")
+                )
+            else:
+                inp_tag = "Space" if self.config.pd.reel_input.strip().lower() == "space" else "M1"
+                holding = snap.decision.hold_mouse if (snap.state == MacroState.REELING and snap.decision is not None) else snap.mouse_down
+                self._sess_live_bar_var.set(
+                    f"Tracker: {state_pretty} · {snap.fps:0.0f} FPS" + (f" · {inp_tag}" if holding else "")
+                )
 
         if self.overlay.visible:
             fallback_rect = self.input_driver.get_window_rect(self.config.window_title)

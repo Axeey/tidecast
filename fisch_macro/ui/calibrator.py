@@ -180,10 +180,12 @@ class ColorEyedropperOverlay:
         capturer: Capturer,
         title: str,
         current_tolerance: int,
-        on_picked: Callable[[ColorSpec], None],
+        on_picked: Optional[Callable[[ColorSpec], None]],
         on_cancel: Optional[Callable[[], None]] = None,
+        on_picked_spot: Optional[Callable[[int, int, ColorSpec], None]] = None,
     ) -> None:
         self._on_picked = on_picked
+        self._on_picked_spot = on_picked_spot
         self._on_cancel = on_cancel
         self._closed = False
         self._tolerance = current_tolerance
@@ -286,8 +288,14 @@ class ColorEyedropperOverlay:
         x = max(0, min(self._w - 1, int(event.x)))
         y = max(0, min(self._h - 1, int(event.y)))
         r, g, b = (int(v) for v in self._rgb[y, x])
+        abs_x = self._screen_rect.left + x
+        abs_y = self._screen_rect.top + y
+        spec = ColorSpec(r=r, g=g, b=b, tolerance=self._tolerance)
         self._win.destroy()
-        self._on_picked(ColorSpec(r=r, g=g, b=b, tolerance=self._tolerance))
+        if self._on_picked is not None:
+            self._on_picked(spec)
+        if self._on_picked_spot is not None:
+            self._on_picked_spot(abs_x, abs_y, spec)
 
     def _cancel(self) -> None:
         if self._closed:

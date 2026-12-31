@@ -2839,6 +2839,374 @@ class TestLullabyShakeCastCancelProof(unittest.TestCase):
             engine.stop()
 
 
+class TestTidelineCoreUpgrades(unittest.TestCase):
+    def test_static_scenery_mask_ignores_endcaps_not_moving_fish(self) -> None:
+        from fisch_macro.vision import compute_static_scenery_mask
+
+        colors = VisionColors()
+        # Frame A & B: dark ocean, bordered purple custom rod bar at x=250..370,
+        # permanent bright decorative end-cap pillar at x=510 (stationary across both frames),
+        # and a real fish moving from x=430 -> x=446 across the two frames.
+        def _scene(fish_x: int) -> np.ndarray:
+            f = np.full((110, 720, 3), (34, 28, 22), dtype=np.uint8)
+            f[36:64, 90:630] = (32, 34, 42)
+            f[36:38, 90:630] = (145, 145, 155)
+            f[62:64, 90:630] = (145, 145, 155)
+            # Custom violet catch bar [250..370]
+            f[38:62, 250:370] = (210, 120, 165)
+            f[36:64, 249:251] = (240, 210, 245)
+            f[36:64, 369:371] = (240, 210, 245)
+            # Permanent bright vertical decorative pillar at x=510..514
+            f[36:64, 510:515] = (248, 248, 252)
+            # Moving dark/bright fish marker
+            f[34:66, fish_x - 2 : fish_x + 3] = (245, 225, 120)
+            return f
+
+        fa = _scene(430)
+        fb = _scene(446)
+        mask = compute_static_scenery_mask(fa, fb, band_rows=(36, 64), bar_left=250.0, bar_right=370.0)
+        self.assertIsNotNone(mask)
+        # Permanent pillar at x=510 MUST be masked; moving fish at x=430 / 446 MUST NOT be masked!
+        self.assertTrue(bool(mask[510]), "Static vertical pillar should be masked")
+        self.assertFalse(bool(mask[430]), "Moving fish position in frame A must not be masked")
+        self.assertFalse(bool(mask[446]), "Moving fish position in frame B must not be masked")
+        self.assertFalse(bool(mask[310]), "Initial catch bar interior must never be masked")
+
+        # Feeding static_ignore_cols to detect_minigame_bar ensures fish_x locks onto the real fish (~446)
+        det = detect_minigame_bar(
+            fb,
+            colors,
+            prev_bar_width=120.0,
+            prev_bar_center=310.0,
+            locked_band=(36, 64),
+            static_ignore_cols=mask,
+        )
+        self.assertTrue(det.active)
+        self.assertIsNotNone(det.fish_x)
+        self.assertAlmostEqual(det.fish_x, 446.0, delta=8.0)
+
+    def test_stage3_edge_template_dropout_recovery(self) -> None:
+        from fisch_macro.vision import _track_bar_edge_template
+
+        # Low-contrast custom bar whose fill matches the rail closely, leaving crisp 1px rim edges
+        # at rows 34..62 and columns 310..420 (width=111) plus a fish line at x=495.
+        f = np.full((110, 720, 3), (46, 50, 58), dtype=np.uint8)
+        f[34:63, 100:620] = (46, 50, 58)
+        # Thin border outline around the bar [310..420]
+        f[34:36, 310:421] = (118, 122, 132)
+        f[61:63, 310:421] = (118, 122, 132)
+        f[34:63, 310:312] = (118, 122, 132)
+        f[34:63, 419:421] = (118, 122, 132)
+        # Fish marker at x=495
+        f[36:61, 494:498] = (230, 230, 240)
+
+        det = _track_bar_edge_template(
+            f,
+            locked_band=(34, 62),
+            bar_width=111.0,
+            prev_bar_center=350.0,
+            prev_fish_x=485.0,
+            prev_track_bounds=(100.0, 620.0),
+        )
+        self.assertIsNotNone(det)
+        self.assertTrue(det.active)
+        self.assertAlmostEqual(det.bar_center, 365.5, delta=3.5)
+        self.assertIsNotNone(det.fish_x)
+        self.assertAlmostEqual(det.fish_x, 495.5, delta=4.5)
+
+        # Teleport guard: if prev_bar_center is far away (>max_shift), Stage 3 must reject rather than teleport
+        far = _track_bar_edge_template(
+            f,
+            locked_band=(34, 62),
+            bar_width=111.0,
+            prev_bar_center=120.0,
+            prev_track_bounds=(100.0, 620.0),
+        )
+        self.assertIsNone(far)
+
+    def test_progress_bar_catch_vs_escape_verification(self) -> None:
+        from fisch_macro.vision import detect_progress_bar_fill
+
+        def _frame_with_progress(prog: float | None, bar_cx: float = 360.0) -> np.ndarray:
+            f = np.full((150, 720, 3), (38, 32, 26), dtype=np.uint8)
+            # Main reel bar at rows 32..60, x=110..610
+            f[32:60, 110:610] = (34, 34, 38)
+            f[32:34, 110:610] = (150, 150, 160)
+            f[58:60, 110:610] = (150, 150, 160)
+            bl = int(bar_cx - 75)
+            br = int(bar_cx + 75)
+            f[34:58, bl:br] = (242, 242, 242)
+            f[32:60, int(bar_cx) - 3 : int(bar_cx) + 4] = (28, 28, 32)
+            if prog is not None:
+                # Progress bar directly below reel bar at rows 86..100, centered x=170..550 (w=380)
+                f[86:100, 170:550] = (26, 28, 34)
+                f[86:88, 170:550] = (135, 138, 148)
+                f[98:100, 170:550] = (135, 138, 148)
+                f[86:100, 170:172] = (135, 138, 148)
+                f[86:100, 548:550] = (135, 138, 148)
+                inner_w = 547 - 173
+                fill_px = int(round(inner_w * max(0.0, min(1.0, prog))))
+                if fill_px > 0:
+                    f[88:98, 173 : 173 + fill_px] = (238, 242, 248)
+            return f
+
+        # 1. Direct fill ratio accuracy
+        self.assertIsNone(detect_progress_bar_fill(_frame_with_progress(None), (32, 60), 110.0, 610.0))
+        self.assertAlmostEqual(
+            detect_progress_bar_fill(_frame_with_progress(0.0), (32, 60), 110.0, 610.0), 0.0, delta=0.04
+        )
+        self.assertAlmostEqual(
+            detect_progress_bar_fill(_frame_with_progress(0.50), (32, 60), 110.0, 610.0), 0.50, delta=0.04
+        )
+        self.assertAlmostEqual(
+            detect_progress_bar_fill(_frame_with_progress(0.95), (32, 60), 110.0, 610.0), 0.95, delta=0.04
+        )
+
+        # 2. Engine catch vs escape verification in Reel-only mode
+        for scenario, prog_seq, expect_caught in [
+            ("escaped", [0.40, 0.25, 0.14, 0.08, 0.05], False),
+            ("caught", [0.45, 0.65, 0.80, 0.92, 0.96], True),
+        ]:
+            cfg = MacroConfig()
+            cfg.session_mode = "Reel only"
+            cfg.utilities.progress_catch_verify = True
+            cfg.timing.bar_appear_confirm_frames = 2
+            cfg.timing.bar_lost_timeout_ms = 60
+            cfg.timing.cooldown_ms = 30
+            cfg.timing.reel_fps = 120
+            win = Rect(0, 0, 1000, 750)
+            reel_r = cfg.reel_roi.to_rect(win)
+
+            class _ProgCap:
+                def __init__(self, seq: list[float]) -> None:
+                    self.seq = seq
+                    self.idx = 0
+
+                def get_primary_screen_rect(self) -> Rect:
+                    return win
+
+                def grab(self, rect: Rect) -> np.ndarray:
+                    if rect == reel_r and self.idx < len(self.seq) + 3:
+                        p = self.seq[min(max(0, self.idx - 2), len(self.seq) - 1)]
+                        self.idx += 1
+                        return _frame_with_progress(p)
+                    return np.full((rect.height, rect.width, 3), (38, 32, 26), dtype=np.uint8)
+
+                def close(self) -> None:
+                    pass
+
+            cap = _ProgCap(prog_seq)
+            drv = MockInputDriver(window_rect=win, focused=True)
+            eng = MacroEngine(cfg, cap, drv)
+            eng.start()
+            try:
+                deadline = time.monotonic() + 2.5
+                while (eng.snapshot().catches + eng.snapshot().lost) < 1 and time.monotonic() < deadline:
+                    time.sleep(0.015)
+                snap = eng.snapshot()
+                if expect_caught:
+                    self.assertGreaterEqual(snap.catches, 1, f"{scenario}: expected catch, got {snap}")
+                    self.assertEqual(snap.lost, 0, f"{scenario}: unexpected lost count, got {snap}")
+                else:
+                    self.assertGreaterEqual(snap.lost, 1, f"{scenario}: expected lost escape, got {snap}")
+                    self.assertEqual(snap.catches, 0, f"{scenario}: escaped fish counted as caught! {snap}")
+            finally:
+                eng.stop()
+
+    def test_space_reel_input_and_lullaby_dual_patch_fallback(self) -> None:
+        from fisch_macro.special_rods import LullabyMetronomeTracker
+
+        # 1. Dual-patch rolling-median fallback activates after 0.75s when no bright white blocks exist
+        tracker = LullabyMetronomeTracker()
+        bh = 28
+        w, h = 600, 120
+        cx = w // 2
+        half_span = max(24, int(round(bh * 3.2)))
+        cy = max(10, h - max(10, int(round(bh * 0.45))))
+        lx = cx - half_span
+        beat_fired = False
+        dt = 0.05
+        for step in range(30):
+            # Dark textured background (never >= 195 so primary white-block detector stays inactive)
+            frame = np.full((h, w, 3), (45, 52, 62), dtype=np.uint8)
+            if step in (20, 21):
+                # Pendulum sweeps across the left dual-patch spot (brightness jumps strongly vs median!)
+                frame[cy - 10 : cy + 11, lx - 10 : lx + 11] = (140, 148, 165)
+            st = tracker.update(frame, dt, bar_height=bh)
+            if step >= 18 and st.active and st.on_beat:
+                beat_fired = True
+                break
+        self.assertTrue(beat_fired, "Lullaby dual-patch fallback failed to detect pendulum pass!")
+
+        # 2. Space reel_input drives Space key_down/key_up (never mouse_down for steering) + releases Space on exit
+        cfg = MacroConfig()
+        cfg.session_mode = "Reel only"
+        cfg.pd.reel_input = "Space"
+        cfg.special_rods.rod_mode = "Lullaby"
+        cfg.utilities.progress_catch_verify = False
+        cfg.timing.bar_appear_confirm_frames = 2
+        cfg.timing.bar_lost_timeout_ms = 60
+        cfg.timing.cooldown_ms = 30
+
+        win = Rect(0, 0, 1000, 750)
+        reel_r = cfg.reel_roi.to_rect(win)
+
+        class _SpaceReelCap:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def get_primary_screen_rect(self) -> Rect:
+                return win
+
+            def grab(self, rect: Rect) -> np.ndarray:
+                if rect == reel_r:
+                    self.n += 1
+                    if self.n <= 10:
+                        # Fish well to the right of bar -> controller wants hold=True -> key_down("space")
+                        return make_minigame_frame(
+                            width=rect.width, height=rect.height, bar_center=220.0, bar_width=110, fish_x=520.0, colors=cfg.colors
+                        )
+                    return np.full((rect.height, rect.width, 3), (30, 35, 45), dtype=np.uint8)
+                return np.full((rect.height, rect.width, 3), (30, 35, 45), dtype=np.uint8)
+
+            def close(self) -> None:
+                pass
+
+        cap = _SpaceReelCap()
+        drv = MockInputDriver(window_rect=win, focused=True)
+        eng = MacroEngine(cfg, cap, drv)
+        eng.start()
+        try:
+            deadline = time.monotonic() + 2.5
+            while eng.snapshot().catches < 1 and time.monotonic() < deadline:
+                time.sleep(0.015)
+            self.assertGreaterEqual(eng.snapshot().catches, 1)
+            self.assertIn(("key_down", "space"), drv.events, "Space reel input must hold Space key")
+            self.assertNotIn(("mouse_down",), drv.events, "Space reel input must NOT hold M1 for steering")
+            self.assertNotIn("space", drv.held_keys, "Space key must be cleanly released on reel exit")
+        finally:
+            eng.stop()
+
+    def test_custom_spot_color_triggers_edge_triggered_and_config_roundtrip(self) -> None:
+        from fisch_macro.config import CustomActionTrigger
+        from fisch_macro.special_rods import CustomTriggerRunner
+
+        trig_e = CustomActionTrigger(name="Ability", key="e", x=0.25, y=0.50, r=250, g=200, b=40, tolerance=25, has_color=True)
+        trig_click = CustomActionTrigger(name="Tap", key="click", x=0.75, y=0.50, r=80, g=240, b=120, tolerance=25, has_color=True)
+        win = Rect(100, 50, 800, 600)
+
+        class _SpotCap:
+            def __init__(self) -> None:
+                self.bgr_left = (20, 20, 20)
+                self.bgr_right = (20, 20, 20)
+
+            def grab(self, rect: Rect) -> np.ndarray:
+                col = self.bgr_left if rect.left < 500 else self.bgr_right
+                f = np.zeros((rect.height, rect.width, 3), dtype=np.uint8)
+                f[:, :] = col
+                return f
+
+        cap = _SpotCap()
+        runner = CustomTriggerRunner([trig_e, trig_click, CustomActionTrigger()])
+        self.assertTrue(runner.has_configured())
+
+        # Off -> no fire
+        self.assertEqual(runner.step(cap, win), [])
+        # Rising edge on slot 0 (BGR for RGB(250,200,40) is (40,200,250)) -> fires ONCE
+        cap.bgr_left = (40, 200, 250)
+        self.assertEqual(runner.step(cap, win), [("e", "Ability")])
+        # Still held on next frame -> disarmed, does NOT spam
+        self.assertEqual(runner.step(cap, win), [])
+        # Clears -> re-arms; meanwhile slot 1 appears -> fires "click"
+        cap.bgr_left = (20, 20, 20)
+        cap.bgr_right = (120, 240, 80)
+        self.assertEqual(runner.step(cap, win), [("click", "Tap")])
+        # Slot 0 reappears -> fires again cleanly
+        cap.bgr_left = (40, 200, 250)
+        self.assertEqual(runner.step(cap, win), [("e", "Ability")])
+        self.assertEqual(runner.fires, 3)
+
+        # Config JSON round-trip preserves custom_triggers, reel_input, private_server_url, progress_catch_verify
+        cfg = MacroConfig()
+        cfg.pd.reel_input = "Space"
+        cfg.utilities.private_server_url = "https://www.roblox.com/games/16732694052/Fisch?privateServerLinkCode=123"
+        cfg.utilities.reconnect_after_s = 45
+        cfg.utilities.progress_catch_verify = False
+        cfg.special_rods.custom_triggers[0] = trig_e
+        cfg.special_rods.custom_triggers[1] = trig_click
+        reloaded = MacroConfig.from_dict(cfg.to_dict())
+        self.assertEqual(reloaded.pd.reel_input, "Space")
+        self.assertEqual(reloaded.utilities.private_server_url, cfg.utilities.private_server_url)
+        self.assertEqual(reloaded.utilities.reconnect_after_s, 45)
+        self.assertFalse(reloaded.utilities.progress_catch_verify)
+        self.assertEqual(len(reloaded.special_rods.custom_triggers), 4)
+        self.assertTrue(reloaded.special_rods.custom_triggers[0].configured)
+        self.assertEqual(reloaded.special_rods.custom_triggers[0].key, "e")
+        self.assertEqual(reloaded.special_rods.custom_triggers[1].key, "click")
+
+    def test_private_server_auto_reconnect_and_url_validation(self) -> None:
+        from fisch_macro.config import is_safe_roblox_server_url
+
+        # URL safety whitelist checks
+        self.assertTrue(is_safe_roblox_server_url("https://www.roblox.com/games/16732694052/Fisch?privateServerLinkCode=abc"))
+        self.assertTrue(is_safe_roblox_server_url("https://web.roblox.com/games/16732694052/Fisch"))
+        self.assertTrue(is_safe_roblox_server_url("roblox://placeId=16732694052"))
+        self.assertFalse(is_safe_roblox_server_url(""))
+        self.assertFalse(is_safe_roblox_server_url("http://www.roblox.com/games/1"))
+        self.assertFalse(is_safe_roblox_server_url("file:///C:/Windows/System32/cmd.exe"))
+        self.assertFalse(is_safe_roblox_server_url("cmd.exe /c calc"))
+
+        # Engine fires reconnect launcher after Roblox window stays closed for > reconnect_after_s
+        cfg = MacroConfig()
+        cfg.require_window_focus = True
+        cfg.utilities.private_server_url = "https://www.roblox.com/games/16732694052/Fisch?privateServerLinkCode=xyz"
+        cfg.utilities.reconnect_after_s = 0  # clamped to 0.05s when _reconnect_launcher hook is injected
+
+        launched: list[str] = []
+        drv = MockInputDriver(focused=False)
+        drv.window_open = False
+        cap = SyntheticCapturer(cfg.colors)
+        eng = MacroEngine(cfg, cap, drv)
+        eng._reconnect_launcher = lambda url: launched.append(url)
+        eng._maybe_auto_reconnect()
+        self.assertEqual(launched, [])
+        time.sleep(0.07)
+        eng._maybe_auto_reconnect()
+        self.assertEqual(launched, [cfg.utilities.private_server_url])
+
+    def test_detection_diagnostic_snapshot_png(self) -> None:
+        cfg = MacroConfig()
+        win = Rect(0, 0, 1000, 750)
+        reel_r = cfg.reel_roi.to_rect(win)
+
+        class _SnapCap:
+            def get_primary_screen_rect(self) -> Rect:
+                return win
+
+            def grab(self, rect: Rect) -> np.ndarray:
+                if rect == reel_r:
+                    return make_minigame_frame(
+                        width=rect.width, height=rect.height, bar_center=360.0, bar_width=130, fish_x=390.0, colors=cfg.colors
+                    )
+                return np.zeros((rect.height, rect.width, 3), dtype=np.uint8)
+
+            def close(self) -> None:
+                pass
+
+        drv = MockInputDriver(window_rect=win, focused=True)
+        eng = MacroEngine(cfg, _SnapCap(), drv)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_png = Path(tmp) / "debug_detection.png"
+            det, summary, saved = eng.run_detection_test(str(out_png))
+            self.assertTrue(det.active)
+            self.assertTrue(summary.startswith("LOCKED"), f"Unexpected diagnostic summary: {summary}")
+            self.assertEqual(saved, str(out_png))
+            self.assertTrue(out_png.exists())
+            raw = out_png.read_bytes()
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"), "Output must be a valid PNG file")
+            self.assertGreater(len(raw), 500)
+
+
 if __name__ == "__main__":
     unittest.main()
 

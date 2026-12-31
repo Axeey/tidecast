@@ -52,6 +52,9 @@ class InputDriver(Protocol):
     def right_click(self, hold_s: float = 0.025) -> None:
         ...
 
+    def pulse_left_click(self, hold_s: float = 0.020) -> None:
+        ...
+
     def click_at(self, x: int, y: int) -> None:
         ...
 
@@ -85,6 +88,9 @@ class InputDriver(Protocol):
     def is_window_focused(self, title_substr: str) -> bool:
         ...
 
+    def is_window_open(self, title_substr: str) -> bool:
+        ...
+
     def focus_window(self, title_substr: str) -> bool:
         ...
 
@@ -103,12 +109,14 @@ class MockInputDriver:
         window_rect: Optional[Rect] = None,
         focused: bool = True,
         can_focus: bool = True,
+        window_open: bool = True,
     ) -> None:
         self._mouse_down = False
         self._right_mouse_down = False
         self._held_keys: set[str] = set()
         self.focused = focused
         self.can_focus = can_focus
+        self.window_open = window_open
         self.window_rect = window_rect or Rect(0, 0, 1920, 1080)
         self.cursor_pos: tuple[int, int] = (500, 500)
         self.events: list[tuple] = []
@@ -133,6 +141,8 @@ class MockInputDriver:
                 out.append(str(ev[1]).lower())
             elif ev[0] == "right_click":
                 out.append("right_click")
+            elif ev[0] == "pulse_left_click":
+                out.append("click")
         return out
 
     @property
@@ -165,6 +175,11 @@ class MockInputDriver:
 
     def right_click(self, hold_s: float = 0.025) -> None:
         self.events.append(("right_click",))
+
+    def pulse_left_click(self, hold_s: float = 0.020) -> None:
+        was = self._mouse_down
+        self.events.append(("pulse_left_click",))
+        self._mouse_down = was
 
     def click_at(self, x: int, y: int) -> None:
         self.cursor_pos = (int(x), int(y))
@@ -204,6 +219,9 @@ class MockInputDriver:
         if k in ("right_click", "rmb", "mouse2"):
             self.right_click(hold_s=hold_s)
             return
+        if k in ("click", "lmb", "mouse1"):
+            self.pulse_left_click(hold_s=hold_s)
+            return
         self.events.append(("tap_key", key_name))
 
     def scroll_wheel(self, steps: int) -> None:
@@ -220,6 +238,9 @@ class MockInputDriver:
 
     def is_window_focused(self, title_substr: str) -> bool:
         return self.focused
+
+    def is_window_open(self, title_substr: str) -> bool:
+        return self.window_open
 
     def focus_window(self, title_substr: str) -> bool:
         self.events.append(("focus_window", title_substr))
@@ -415,6 +436,23 @@ class WindowsInputDriver:
         self._send_mouse(MOUSEEVENTF_RIGHTUP)
         self._right_mouse_down = False
 
+    def pulse_left_click(self, hold_s: float = 0.020) -> None:
+        """Send a crisp left-click pulse while restoring any active M1 hold state cleanly."""
+        was_down = self._mouse_down
+        if was_down:
+            self._send_mouse(MOUSEEVENTF_LEFTUP)
+            self._mouse_down = False
+            time.sleep(max(0.012, hold_s))
+        self._send_mouse(MOUSEEVENTF_LEFTDOWN)
+        self._mouse_down = True
+        time.sleep(max(0.012, hold_s))
+        self._send_mouse(MOUSEEVENTF_LEFTUP)
+        self._mouse_down = False
+        if was_down:
+            time.sleep(0.008)
+            self._send_mouse(MOUSEEVENTF_LEFTDOWN)
+            self._mouse_down = True
+
     def move_to(self, x: int, y: int) -> None:
         """Move cursor to (x, y) with a 2px relative nudge + re-anchor so Roblox registers hover without drift."""
         self._user32.SetCursorPos(int(x), int(y))
@@ -519,6 +557,9 @@ class WindowsInputDriver:
         if k in ("right_click", "rmb", "mouse2"):
             self.right_click(hold_s=hold_s)
             return
+        if k in ("click", "lmb", "mouse1"):
+            self.pulse_left_click(hold_s=hold_s)
+            return
         vk = self._resolve_vk(k)
         down_inp = self._build_key_input(vk, key_up=False)
         up_inp = self._build_key_input(vk, key_up=True)
@@ -578,6 +619,12 @@ class WindowsInputDriver:
         if not fg:
             return False
         return needle in self._get_window_title(fg).lower()
+
+    def is_window_open(self, title_substr: str) -> bool:
+        needle = title_substr.strip().lower()
+        if not needle:
+            return True
+        return self._find_window(needle) is not None
 
     def focus_window(self, title_substr: str) -> bool:
         """Restore (if minimized) and bring the target Roblox window to the foreground."""

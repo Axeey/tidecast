@@ -438,6 +438,7 @@ def _detect_universal_bar(
     prev_bar_center: Optional[float] = None,
     prev_bar_width: Optional[float] = None,
     prev_track_bounds: Optional[Tuple[float, float]] = None,
+    static_ignore_cols: Optional[np.ndarray] = None,
 ) -> Optional[BarDetection]:
     """
     Universal, skin-agnostic structural + chromatic detector supporting EVERY Fisch rod style:
@@ -1344,6 +1345,10 @@ def _detect_universal_bar(
         score_x[:mask_l] = 0.0
         score_x[mask_r:] = 0.0
 
+    # Suppress 2-frame verified static track scenery (end-caps / decorative dividers)
+    if static_ignore_cols is not None and static_ignore_cols.ndim == 1 and static_ignore_cols.size >= score_x.size:
+        score_x[static_ignore_cols[: score_x.size]] = 0.0
+
     # Sharper 5-tap box filter preserves thin 5-10px fish needles while smoothing dagger noise
     kernel = np.ones(5, dtype=np.float32) / 5.0
     smoothed = np.convolve(score_x, kernel, mode="same")
@@ -1744,6 +1749,7 @@ def detect_minigame_bar(
     prev_bar_width: Optional[float] = None,
     prev_track_bounds: Optional[Tuple[float, float]] = None,
     locked_style: Optional[str] = None,
+    static_ignore_cols: Optional[np.ndarray] = None,
 ) -> BarDetection:
     """
     Universal Fisch minigame bar detector supporting ALL rod styles:
@@ -1753,8 +1759,8 @@ def detect_minigame_bar(
          Sanguine, Fabulous, Pinion's Aria, Rainbow Cluster, Blade of Glorp, Gold Mastery, etc.)
 
     Accepts optional temporal continuity hints from the previous active frame (`locked_band`,
-    `prev_fish_x`, `prev_bar_center`, `prev_bar_width`, `prev_track_bounds`, `locked_style`)
-    for fast (~2–4 ms) 120 FPS tracking with zero mid-reel dropouts.
+    `prev_fish_x`, `prev_bar_center`, `prev_bar_width`, `prev_track_bounds`, `locked_style`,
+    `static_ignore_cols`) for fast (~2–4 ms) 120 FPS tracking with zero mid-reel dropouts.
     """
     if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 1 or frame_bgr.shape[1] < 4:
         return BarDetection(
@@ -1826,6 +1832,7 @@ def detect_minigame_bar(
             prev_bar_center=prev_bar_center,
             prev_bar_width=prev_bar_width,
             prev_track_bounds=prev_track_bounds,
+            static_ignore_cols=static_ignore_cols,
         )
         if uni_det is not None:
             if _is_suspicious_locked(uni_det):
@@ -1837,6 +1844,7 @@ def detect_minigame_bar(
                         prev_bar_center=prev_bar_center,
                         prev_bar_width=prev_bar_width,
                         prev_track_bounds=prev_track_bounds,
+                        static_ignore_cols=static_ignore_cols,
                     )
                 )
                 return _prefer_unlocked_alt(uni_det, alt_det)
@@ -1850,6 +1858,7 @@ def detect_minigame_bar(
                     prev_bar_center=prev_bar_center,
                     prev_bar_width=prev_bar_width,
                     prev_track_bounds=prev_track_bounds,
+                    static_ignore_cols=static_ignore_cols,
                 )
             )
             if uni_det is not None:
@@ -1878,6 +1887,7 @@ def detect_minigame_bar(
             prev_bar_center=prev_bar_center,
             prev_bar_width=prev_bar_width,
             prev_track_bounds=prev_track_bounds,
+            static_ignore_cols=static_ignore_cols,
         )
         if uni_check is not None and (
             uni_check.bar_width >= classic_det.bar_width * 1.45
@@ -1908,6 +1918,7 @@ def detect_minigame_bar(
             prev_bar_center=prev_bar_center,
             prev_bar_width=prev_bar_width,
             prev_track_bounds=prev_track_bounds,
+            static_ignore_cols=static_ignore_cols,
         )
         if uni_det is not None:
             return uni_det
@@ -1921,10 +1932,30 @@ def detect_minigame_bar(
                     prev_bar_center=prev_bar_center,
                     prev_bar_width=prev_bar_width,
                     prev_track_bounds=prev_track_bounds,
+                    static_ignore_cols=static_ignore_cols,
                 )
             )
             if uni_det is not None:
                 return uni_det
+
+    # --- Stage 3: Locked-Strip Fixed-Width Edge-Template Dropout Recovery (Tideline-inspired) ---
+    if (
+        locked_band is not None
+        and prev_bar_width is not None
+        and prev_bar_width >= 16.0
+        and prev_bar_center is not None
+    ):
+        tpl_det = _track_bar_edge_template(
+            frame_bgr,
+            locked_band=locked_band,
+            bar_width=prev_bar_width,
+            prev_bar_center=prev_bar_center,
+            prev_fish_x=prev_fish_x,
+            prev_track_bounds=prev_track_bounds,
+            static_ignore_cols=static_ignore_cols,
+        )
+        if tpl_det is not None:
+            return tpl_det
 
     return BarDetection(
         active=False,
@@ -2184,3 +2215,400 @@ def detect_cast_fill(frame_bgr: np.ndarray, fill_color: ColorSpec) -> Optional[f
     height = frame_bgr.shape[0]
     fill_ratio = float(height - top_row) / float(height)
     return max(0.0, min(1.0, fill_ratio))
+
+
+def compute_static_scenery_mask(
+    frame_a_bgr: np.ndarray,
+    frame_b_bgr: np.ndarray,
+    band_rows: Tuple[int, int],
+    bar_left: float,
+    bar_right: float,
+    edge_thresh: float = 16.0,
+) -> Optional[np.ndarray]:
+    """
+    2-frame verified static scenery column mask (upgraded from Tideline's `fixed_columns`).
+    Identifies permanent vertical track end-caps / decorative frame pillars strictly outside
+    the initial catch bar that remain pixel-identical across two frames, then dilates ±3px
+    so static track scenery never hijacks `fish_x` during reeling.
+    """
+    if (
+        frame_a_bgr.ndim != 3
+        or frame_b_bgr.shape != frame_a_bgr.shape
+        or frame_a_bgr.shape[1] < 40
+    ):
+        return None
+    h, w, _ = frame_a_bgr.shape
+    r0, r1 = int(band_rows[0]), int(band_rows[1])
+    if r0 < 0 or r1 >= h or (r1 - r0) < 6:
+        return None
+
+    in_r0 = r0 + 2 if (r1 - r0) >= 10 else r0
+    in_r1 = r1 - 1 if (r1 - r0) >= 10 else r1 + 1
+    a16 = frame_a_bgr[in_r0:in_r1].astype(np.int16)
+    b16 = frame_b_bgr[in_r0:in_r1].astype(np.int16)
+    if a16.shape[0] < 4 or a16.shape[1] < 16:
+        return None
+
+    gx_a = np.median(_max3_absdiff(a16[:, 1:], a16[:, :-1]), axis=0)
+    gx_b = np.median(_max3_absdiff(b16[:, 1:], b16[:, :-1]), axis=0)
+    # Require both frames to exhibit the strong vertical edge AND stay temporally stable
+    # (prevents masking a moving fish that happens to sit outside the bar on frame 0!)
+    col_motion = np.mean(_max3_absdiff(a16[:, :-1], b16[:, :-1]), axis=0)
+    strong = (gx_a >= edge_thresh) & (gx_b >= edge_thresh) & (col_motion <= 6.5)
+
+    # Never mask inside or immediately adjacent to the initial catch bar
+    xs = np.arange(strong.size, dtype=np.float32)
+    far_from_bar = (xs < (float(bar_left) - 14.0)) | (xs > (float(bar_right) + 14.0))
+    strong &= far_from_bar
+
+    if not np.any(strong):
+        return None
+
+    out = np.zeros(w, dtype=bool)
+    out[: strong.size] = strong
+    dilated = out.copy()
+    for k in (1, 2, 3):
+        dilated[k:] |= out[:-k]
+        dilated[:-k] |= out[k:]
+    return dilated
+
+
+def _track_bar_edge_template(
+    frame_bgr: np.ndarray,
+    locked_band: Tuple[int, int],
+    bar_width: float,
+    prev_bar_center: float,
+    prev_fish_x: Optional[float] = None,
+    prev_track_bounds: Optional[Tuple[float, float]] = None,
+    static_ignore_cols: Optional[np.ndarray] = None,
+    edge_thresh: float = 10.0,
+) -> Optional[BarDetection]:
+    """
+    Tideline-inspired locked-strip fixed-width edge-template dropout recovery (Stage 3).
+    Runs ONLY when Stage 1 & Stage 2 return None mid-reel (e.g., transient VFX dimming on a
+    faint custom skin), sliding a width-locked box along `locked_band` to score
+    `top_bot_edge_cover + left_wall + right_wall`.
+    """
+    h, w, _ = frame_bgr.shape
+    bw = int(round(bar_width))
+    r0, r1 = int(locked_band[0]), int(locked_band[1])
+    if bw < 16 or w <= bw + 4 or r0 < 0 or r1 >= h or (r1 - r0) < 8:
+        return None
+
+    y0 = max(0, r0 - 3)
+    y1 = min(h, r1 + 4)
+    strip = frame_bgr[y0:y1].astype(np.int16)
+    sh = strip.shape[0]
+    if sh < 10:
+        return None
+
+    gy = _max3_absdiff(strip[2:], strip[:-2])
+    gx = _max3_absdiff(strip[:, 2:], strip[:, :-2])
+    gy_full = np.zeros((sh, w), dtype=np.int16)
+    gx_full = np.zeros((sh, w), dtype=np.int16)
+    gy_full[1:-1, :] = gy
+    gx_full[:, 1:-1] = gx
+
+    top_rel = r0 - y0
+    bot_rel = r1 - y0
+    t_lo, t_hi = max(0, top_rel - 2), min(sh, top_rel + 3)
+    b_lo, b_hi = max(0, bot_rel - 2), min(sh, bot_rel + 3)
+    if t_hi <= t_lo or b_hi <= b_lo:
+        return None
+
+    flat = (np.max(gy_full[t_lo:t_hi], axis=0) > edge_thresh) & (
+        np.max(gy_full[b_lo:b_hi], axis=0) > edge_thresh
+    )
+    csum = np.zeros(w + 1, dtype=np.int32)
+    np.cumsum(flat, out=csum[1:])
+    cover = (csum[bw:] - csum[:-bw]).astype(np.float32) / float(bw)
+
+    in_lo = min(sh - 1, top_rel + 2)
+    in_hi = max(in_lo + 1, min(sh, bot_rel - 1))
+    side = np.mean(gx_full[in_lo:in_hi] > edge_thresh, axis=0).astype(np.float32)
+    wide = _sliding_max_1d(side, 2)
+
+    n = min(cover.size, w - bw)
+    if n <= 0:
+        return None
+
+    score = cover[:n] + wide[:n] + wide[bw : bw + n]
+
+    # Restrict search within realistic motion radius around prev_bar_center (prevents post-catch teleports)
+    max_shift = max(135.0, bar_width * 1.35)
+    xs_left = np.arange(n, dtype=np.float32)
+    cand_centers = xs_left + float(bw) * 0.5
+    valid = np.abs(cand_centers - float(prev_bar_center)) <= max_shift
+    if not np.any(valid):
+        return None
+
+    masked_score = np.where(valid, score, -1.0)
+    left = int(np.argmax(masked_score))
+    best_score = float(masked_score[left])
+    best_cover = float(cover[left])
+    if best_score < 1.85 or best_cover < 0.58:
+        return None
+
+    right = left + bw - 1
+    bar_c = left + float(bw) * 0.5
+
+    # Track bounds
+    if prev_track_bounds is not None:
+        tl, tr = float(prev_track_bounds[0]), float(prev_track_bounds[1])
+    else:
+        tl, tr = float(w) * 0.11, float(w) * 0.89
+    tw = max(bar_width, tr - tl + 1.0)
+
+    # Fish marker via median vertical edge outside ±7px of bar edges and static_ignore_cols
+    mark = np.median(gx_full[in_lo:in_hi], axis=0).astype(np.float32)
+    for edge_x in (left, right):
+        mark[max(0, edge_x - 7) : min(w, edge_x + 8)] = 0.0
+    ml = max(0, int(round(tl)) + 6)
+    mr = min(w, int(round(tr)) - 6)
+    if mr > ml + 16:
+        mark[:ml] = 0.0
+        mark[mr:] = 0.0
+    if static_ignore_cols is not None and static_ignore_cols.size >= w:
+        mark[static_ignore_cols[:w]] = 0.0
+
+    if prev_fish_x is not None:
+        xs_f = np.arange(w, dtype=np.float32)
+        prox = np.where(np.abs(xs_f - float(prev_fish_x)) <= 95.0, 1.25, 1.0)
+        peak_idx = int(np.argmax(mark * prox))
+    else:
+        peak_idx = int(np.argmax(mark))
+
+    fish_x: Optional[float] = None
+    if float(mark[peak_idx]) >= max(14.0, edge_thresh * 1.6):
+        lo = max(0, peak_idx - 12)
+        near = mark[lo : min(w, peak_idx + 13)]
+        cols = lo + np.flatnonzero(near > float(near.max()) * 0.45)
+        if cols.size > 0:
+            fish_x = float(cols[0] + cols[-1]) * 0.5
+
+    return BarDetection(
+        active=True,
+        fish_x=fish_x,
+        bar_left=float(left),
+        bar_right=float(right),
+        bar_center=bar_c,
+        bar_width=float(bw),
+        track_coverage=best_cover,
+        track_left=tl,
+        track_right=tr,
+        track_width=tw,
+        bar_ratio=max(0.0, min(1.0, float(bw) / max(1.0, tw))),
+        band_rows=(r0, r1),
+        bar_style="custom",
+    )
+
+
+def detect_progress_bar_fill(
+    frame_bgr: np.ndarray,
+    band_rows: Optional[Tuple[int, int]],
+    track_left: Optional[float] = None,
+    track_right: Optional[float] = None,
+) -> Optional[float]:
+    """
+    Auto-detect Fisch's horizontal catch progress bar directly below `band_rows` inside `reel_roi`
+    and return its left-to-right fill ratio in [0.0, 1.0], or None if no progress bar is visible.
+    Supports both classic bright-white and real glossy/green/tinted Fisch progress bars.
+    """
+    if frame_bgr.ndim != 3 or band_rows is None:
+        return None
+    h, w, _ = frame_bgr.shape
+    r1 = int(band_rows[1])
+    scan_y0 = r1 + 8
+    scan_y1 = min(h - 2, r1 + 78)
+    if scan_y1 - scan_y0 < 12 or w < 80:
+        return None
+
+    tl = int(round(track_left)) if track_left is not None else int(round(w * 0.14))
+    tr = int(round(track_right)) if track_right is not None else int(round(w * 0.86))
+    tl = max(0, min(w - 20, tl))
+    tr = max(tl + 20, min(w, tr))
+    span_w = tr - tl
+    if span_w < 60:
+        return None
+
+    sub = frame_bgr[scan_y0:scan_y1, tl:tr].astype(np.int16)
+    sh, sw, _ = sub.shape
+    if sh < 12 or sw < 60:
+        return None
+
+    # Stride-2 vertical gradient captures anti-aliased Roblox UI box borders cleanly
+    gy = _max3_absdiff(sub[2:], sub[:-2])
+    row_ef = np.mean(gy >= 14, axis=1)
+    edge_rows = np.where(row_ef >= 0.24)[0]
+    if edge_rows.size < 2:
+        return None
+
+    # Find the outer horizontal progress bar container (height 8..28px, centered under track)
+    best_pair: Optional[Tuple[int, int, int, int, float]] = None
+    best_score = -1.0
+    for i in range(edge_rows.size):
+        pr0 = int(edge_rows[i])
+        top_m = gy[pr0] >= 12
+        for j in range(i + 1, edge_rows.size):
+            pr1 = int(edge_rows[j])
+            dh = pr1 - pr0
+            if dh < 8:
+                continue
+            if dh > 28:
+                break
+            both_m = top_m & (gy[pr1] >= 12)
+            run = _largest_1d_run(both_m, min_len=max(40, int(round(sw * 0.36))), max_gap=12)
+            if run is None:
+                continue
+            rx0, rx1 = run
+            rw = rx1 - rx0 + 1
+            cov = float(np.mean(both_m[rx0 : rx1 + 1]))
+            if cov < 0.58:
+                continue
+            mid_err = abs(0.5 * (rx0 + rx1) - 0.5 * sw) / float(sw)
+            if mid_err > 0.14:
+                continue
+            # Prefer full outer progress bar frame over thin inner gloss highlight bands
+            sc = float(rw) * cov * (1.2 - mid_err) * (1.0 + 0.04 * min(dh, 22))
+            if sc > best_score:
+                best_score = sc
+                best_pair = (pr0 + 1, pr1 + 1, rx0, rx1, cov)
+
+    if best_pair is None:
+        return None
+
+    pr0, pr1, rx0, rx1, _ = best_pair
+    dh = pr1 - pr0
+    pad_y = max(3, dh // 5) if dh >= 10 else 2
+    in_y0 = pr0 + pad_y
+    in_y1 = pr1 - pad_y + 1
+    in_x0 = rx0 + 3
+    in_x1 = rx1 - 2
+    if in_y1 <= in_y0 or in_x1 - in_x0 < 24:
+        return None
+
+    bar_patch = frame_bgr[scan_y0 + in_y0 : scan_y0 + in_y1, tl + in_x0 : tl + in_x1]
+    cmax = _max3(bar_patch).astype(np.float32)
+    cmin = np.minimum(np.minimum(bar_patch[:, :, 0], bar_patch[:, :, 1]), bar_patch[:, :, 2]).astype(np.float32)
+    col_peak = np.max(cmax, axis=0)
+    col_sat = np.max(cmax - cmin, axis=0)
+    bar_w = col_peak.size
+
+    # Filled columns have either bright peak (white/gloss highlight >=118) or saturated fill (sat>=28 & peak>=65);
+    # unfilled rail is dark neutral grey (peak <= 95, sat <= 15).
+    filled_cols = (col_peak >= 118.0) | ((col_sat >= 28.0) & (col_peak >= 65.0))
+    if not np.any(filled_cols):
+        if float(np.mean(col_peak <= 105.0)) >= 0.70:
+            return 0.0
+        return None
+
+    # Require filled region to anchor near the left edge (within first 14% of progress bar)
+    first_idx = int(np.argmax(filled_cols))
+    if first_idx > max(12, int(round(bar_w * 0.14))):
+        return None
+
+    fill_run = _largest_1d_run(filled_cols, min_len=2, max_gap=8)
+    if fill_run is None or fill_run[0] > max(12, int(round(bar_w * 0.14))):
+        return 0.0
+    return max(0.0, min(1.0, float(fill_run[1] + 1) / float(bar_w)))
+
+
+def render_detection_diagnostic(
+    frame_bgr: np.ndarray,
+    det: BarDetection,
+    out_path: str,
+    progress: Optional[float] = None,
+    rhythm_active: bool = False,
+) -> str:
+    """
+    Save an annotated diagnostic PNG showing exactly what tidecast.'s vision locked onto:
+      - Bright green box around detected catch bar [bar_left..bar_right]
+      - Bright cyan vertical crosshair on fish_x
+      - Purple vertical markers on track_left / track_right
+      - Status header strip with style, bar ratio, fish position, and progress %
+    Inspired by Tideline's `debug_capture` tool.
+    """
+    if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 4 or frame_bgr.shape[1] < 4:
+        raise ValueError("Invalid diagnostic frame")
+
+    h, w, _ = frame_bgr.shape
+    header_h = 34
+    # Convert BGR -> RGB canvas with dark status banner on top
+    canvas = np.zeros((h + header_h, w, 3), dtype=np.uint8)
+    canvas[:header_h, :] = (16, 22, 34)
+    canvas[header_h:, :] = frame_bgr[:, :, ::-1]
+
+    def _hline(y: int, x0: int, x1: int, rgb: Tuple[int, int, int], thick: int = 2) -> None:
+        for dy in range(thick):
+            yy = header_h + y + dy
+            if header_h <= yy < h + header_h:
+                canvas[yy, max(0, x0) : min(w, x1 + 1)] = rgb
+
+    def _vline(x: int, y0: int, y1: int, rgb: Tuple[int, int, int], thick: int = 2) -> None:
+        for dx in range(thick):
+            xx = x + dx
+            if 0 <= xx < w:
+                canvas[header_h + max(0, y0) : header_h + min(h, y1 + 1), xx] = rgb
+
+    if det.active:
+        r0, r1 = det.band_rows if det.band_rows is not None else (0, h - 1)
+        if det.track_left is not None and det.track_right is not None:
+            tl, tr = int(round(det.track_left)), int(round(det.track_right))
+            _vline(tl, max(0, r0 - 8), min(h - 1, r1 + 8), (167, 139, 250), thick=2)
+            _vline(tr, max(0, r0 - 8), min(h - 1, r1 + 8), (167, 139, 250), thick=2)
+            _hline(r0, tl, tr, (167, 139, 250), thick=1)
+            _hline(r1, tl, tr, (167, 139, 250), thick=1)
+        if det.bar_left is not None and det.bar_right is not None:
+            bl, br = int(round(det.bar_left)), int(round(det.bar_right))
+            _hline(r0, bl, br, (52, 211, 153), thick=2)
+            _hline(r1, bl, br, (52, 211, 153), thick=2)
+            _vline(bl, r0, r1, (52, 211, 153), thick=2)
+            _vline(br, r0, r1, (52, 211, 153), thick=2)
+        if det.fish_x is not None:
+            fx = int(round(det.fish_x))
+            _vline(fx, max(0, r0 - 14), min(h - 1, r1 + 14), (56, 189, 248), thick=2)
+
+    status_txt = (
+        f"LOCKED [{det.bar_style or 'bar'}]  bar={det.bar_ratio * 100:.0f}% ({det.bar_width:.0f}px)"
+        f"  fish={'%.0fpx' % det.fish_x if det.fish_x is not None else 'none'}"
+        f"  track={det.track_width:.0f}px"
+        + (f"  prog={progress * 100:.0f}%" if progress is not None else "")
+        if det.active
+        else ("RHYTHM 4K HIGHWAY DETECTED" if rhythm_active else "NO MINIGAME BAR DETECTED")
+    )
+
+    try:
+        from PIL import Image, ImageDraw
+
+        img = Image.fromarray(canvas, mode="RGB")
+        draw = ImageDraw.Draw(img)
+        txt_col = (52, 211, 153) if (det.active or rhythm_active) else (248, 113, 113)
+        draw.text((12, 10), status_txt, fill=txt_col)
+        img.save(out_path, format="PNG")
+    except Exception:
+        # Pure-stdlib PNG writer fallback if Pillow is absent
+        import struct
+        import zlib
+
+        ih, iw = canvas.shape[:2]
+        raw = b"".join(b"\x00" + canvas[y].tobytes() for y in range(ih))
+
+        def _chunk(tag: bytes, payload: bytes) -> bytes:
+            return (
+                struct.pack("!I", len(payload))
+                + tag
+                + payload
+                + struct.pack("!I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+            )
+
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack("!IIBBBBB", iw, ih, 8, 2, 0, 0, 0))
+            + _chunk(b"IDAT", zlib.compress(raw, 6))
+            + _chunk(b"IEND", b"")
+        )
+        with open(out_path, "wb") as fh:
+            fh.write(png)
+
+    return status_txt
+

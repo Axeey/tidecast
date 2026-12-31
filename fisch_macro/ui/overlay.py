@@ -110,14 +110,22 @@ def draw_hud_card(
     # State title + right percentage/metric
     state_label = snap.state.value.replace("_", " ").title()
     c.create_text(14, 62, anchor="w", text=state_label, fill=TEXT, font=("Segoe UI", 15, "bold"))
-    right_stat = f"{snap.success_rate:.0f}%" if snap.attempts > 0 else f"{snap.fps:0.0f} fps"
-    c.create_text(width - 14, 62, anchor="e", text=right_stat, fill=ACCENT, font=("Segoe UI", 14, "bold"))
+    if snap.state == MacroState.REELING and snap.progress_pct is not None:
+        prog_int = int(round(max(0.0, min(1.0, snap.progress_pct)) * 100.0))
+        right_stat = f"PROG {prog_int}%"
+        right_col = "#4ADE80" if prog_int >= 45 else ("#FBBF24" if prog_int >= 22 else "#FB7185")
+        c.create_text(width - 14, 62, anchor="e", text=right_stat, fill=right_col, font=("Segoe UI", 11, "bold"))
+    else:
+        right_stat = f"{snap.success_rate:.0f}%" if snap.attempts > 0 else f"{snap.fps:0.0f} fps"
+        c.create_text(width - 14, 62, anchor="e", text=right_stat, fill=ACCENT, font=("Segoe UI", 14, "bold"))
 
     if snap.state == MacroState.REELING:
         if snap.special_status:
             action_sub = snap.special_status[:36]
         else:
-            action_sub = "Reeling · holding M1" if snap.mouse_down else "Reeling · releasing M1"
+            inp_lbl = "Space" if config.pd.reel_input.strip().lower() == "space" else "M1"
+            holding_now = snap.decision.hold_mouse if snap.decision is not None else snap.mouse_down
+            action_sub = f"Reeling · holding {inp_lbl}" if holding_now else f"Reeling · releasing {inp_lbl}"
     elif snap.state == MacroState.SHAKING:
         method_tag = snap.shake_method or "Vision"
         if method_tag == "UI Nav":
@@ -202,6 +210,16 @@ def draw_hud_card(
         mid = (rx0 + rx1) / 2
         _rounded_rect(c, mid - 24, ry0 + 2, mid + 24, ry1 - 2, r=4, fill="#1B1926", outline="#322B4B", width=1)
         c.create_rectangle(mid - 1.5, ry0 + 4, mid + 1.5, ry1 - 4, fill=DIM, outline="")
+
+    # Compact live catch-progress strip right below the tracking rail when detected
+    if snap.state == MacroState.REELING and snap.progress_pct is not None:
+        prog_clamped = max(0.0, min(1.0, float(snap.progress_pct)))
+        py0, py1 = ry1 + 3, ry1 + 7
+        c.create_rectangle(rx0, py0, rx1, py1, fill="#151722", outline="")
+        fill_w = max(2.0, rw * prog_clamped) if prog_clamped > 0.0 else 0.0
+        if fill_w > 0.0:
+            p_col = "#4ADE80" if prog_clamped >= 0.45 else ("#FBBF24" if prog_clamped >= 0.22 else "#FB7185")
+            c.create_rectangle(rx0, py0, rx0 + fill_w, py1, fill=p_col, outline="")
 
     # Row 1: SESSION TIME / AQUARIUM / AUTO SELL
     total_s = int(snap.uptime_s)

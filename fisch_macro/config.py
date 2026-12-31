@@ -114,6 +114,7 @@ class PDParams:
     spam_pulse_ms: int = 38
     adaptive_bar_scaling: bool = True
     invert_direction: bool = False
+    reel_input: str = "Mouse"  # "Mouse" (LMB) or "Space" (leaves LMB free for Lullaby/click triggers)
 
 
 @dataclass
@@ -183,6 +184,13 @@ class UtilityParams:
     appraise_interact_key: str = "e"
     appraise_click_x: float = 0.500
     appraise_click_y: float = 0.680
+
+    # Private Server Auto-Reconnect (launches Roblox server URL if window closes > reconnect_after_s)
+    private_server_url: str = ""
+    reconnect_after_s: int = 30
+
+    # Auto-detect Fisch progress bar below the reel bar to separate real catches from escaped fish
+    progress_catch_verify: bool = True
 
     recovery_after_timeouts: int = 3
 
@@ -288,6 +296,49 @@ RHYTHM_KEY_PRESETS: dict[str, str] = {
 }
 
 
+def is_safe_roblox_server_url(url: str) -> bool:
+    """Validate that an auto-reconnect URL only targets official Roblox web/client schemes."""
+    s = str(url or "").strip()
+    lo = s.lower()
+    return (
+        lo.startswith("https://www.roblox.com/")
+        or lo.startswith("https://web.roblox.com/")
+        or lo.startswith("roblox://")
+    )
+
+
+@dataclass
+class CustomActionTrigger:
+    """User-defined Spot + Color action trigger (fires a key or M1 click once per color appearance)."""
+
+    name: str = ""
+    key: str = ""  # Any key (e.g. "e", "f", "shift", "space") or "click"
+    x: float = -1.0  # Normalized window X [0.0..1.0], <0 means unset
+    y: float = -1.0  # Normalized window Y [0.0..1.0], <0 means unset
+    r: int = 255
+    g: int = 255
+    b: int = 255
+    tolerance: int = 28
+    has_color: bool = False
+
+    @property
+    def configured(self) -> bool:
+        return (
+            bool(self.key.strip())
+            and 0.0 <= self.x <= 1.0
+            and 0.0 <= self.y <= 1.0
+            and self.has_color
+        )
+
+    @property
+    def color_spec(self) -> ColorSpec:
+        return ColorSpec(r=self.r, g=self.g, b=self.b, tolerance=self.tolerance)
+
+    @property
+    def hex(self) -> str:
+        return f"#{self.r:02X}{self.g:02X}{self.b:02X}"
+
+
 @dataclass
 class SpecialRodParams:
     """Configuration for Fisch special rod minigames (100% external screen-vision + SendInput)."""
@@ -304,6 +355,9 @@ class SpecialRodParams:
     rhythm_lead_ms: int = 38  # Lead time before receptor center for 4-lane rhythm taps
     charge_release_interval_ms: int = 1650  # Release pulse interval for Maelstrom / Lemonade
     active_ability_interval_ms: int = 2400  # Ability trigger cadence for xorcist / Dutchman's Rod
+    custom_triggers: list[CustomActionTrigger] = field(
+        default_factory=lambda: [CustomActionTrigger() for _ in range(4)]
+    )
 
 
 @dataclass
@@ -404,9 +458,44 @@ class MacroConfig:
         ):
             shake_roi = defaults.shake_roi
 
-        special_rods = _sub(SpecialRodParams, "special_rods", defaults.special_rods)
+        raw_sr = data.get("special_rods")
+        if isinstance(raw_sr, dict):
+            sr_merged = asdict(defaults.special_rods)
+            for k in sr_merged:
+                if k in raw_sr and k != "custom_triggers":
+                    sr_merged[k] = raw_sr[k]
+            raw_trigs = raw_sr.get("custom_triggers")
+            parsed_trigs: list[CustomActionTrigger] = []
+            if isinstance(raw_trigs, list):
+                for item in raw_trigs[:4]:
+                    if isinstance(item, dict):
+                        parsed_trigs.append(
+                            CustomActionTrigger(
+                                name=str(item.get("name", "")),
+                                key=str(item.get("key", "")),
+                                x=float(item.get("x", -1.0)),
+                                y=float(item.get("y", -1.0)),
+                                r=int(item.get("r", 255)),
+                                g=int(item.get("g", 255)),
+                                b=int(item.get("b", 255)),
+                                tolerance=int(item.get("tolerance", 28)),
+                                has_color=bool(item.get("has_color", False)),
+                            )
+                        )
+            while len(parsed_trigs) < 4:
+                parsed_trigs.append(CustomActionTrigger())
+            sr_merged["custom_triggers"] = parsed_trigs
+            special_rods = SpecialRodParams(**sr_merged)
+        else:
+            special_rods = defaults.special_rods
+
         if special_rods.rod_mode not in SPECIAL_ROD_MODES:
             special_rods.rod_mode = "Auto"
+
+        pd_params = _sub(PDParams, "pd", defaults.pd)
+        pd_params.reel_input = (
+            "Space" if str(pd_params.reel_input).strip().lower() == "space" else "Mouse"
+        )
 
         return cls(
             active_profile=str(data.get("active_profile", defaults.active_profile)),
@@ -422,7 +511,7 @@ class MacroConfig:
             cast_roi=_roi("cast_roi", defaults.cast_roi),
             rhythm_roi=_roi("rhythm_roi", defaults.rhythm_roi),
             colors=colors,
-            pd=_sub(PDParams, "pd", defaults.pd),
+            pd=pd_params,
             cast=_sub(CastParams, "cast", defaults.cast),
             shake=_sub(ShakeParams, "shake", defaults.shake),
             special_rods=special_rods,

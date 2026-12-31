@@ -24,9 +24,12 @@ class RodProfile:
     special_rod_mode: Optional[str] = None
 
     def apply_to(self, config: MacroConfig) -> None:
+        prev_reel_input = config.pd.reel_input
         config.active_profile = self.name
         config.tracking_style = self.pd.tracking_method
         config.pd = PDParams(**asdict(self.pd))
+        if self.builtin and self.pd.reel_input == "Mouse" and prev_reel_input in ("Mouse", "Space"):
+            config.pd.reel_input = prev_reel_input
         config.cast = CastParams(**asdict(self.cast))
         config.shake = ShakeParams(**asdict(self.shake))
         if self.special_rod_mode and self.special_rod_mode in SPECIAL_ROD_MODES:

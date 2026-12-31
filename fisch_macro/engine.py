@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import deque
+import os
 import random
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -12,7 +14,7 @@ from typing import Callable, Optional, Tuple
 import numpy as np
 
 from .capture import Capturer
-from .config import MacroConfig, Rect
+from .config import MacroConfig, Rect, is_safe_roblox_server_url
 from .controller import ControlDecision, PredictivePDController
 from .input_driver import InputDriver
 from .special_rods import (
@@ -24,9 +26,12 @@ from .special_rods import (
 )
 from .vision import (
     BarDetection,
+    compute_static_scenery_mask,
     detect_cast_fill,
     detect_minigame_bar,
+    detect_progress_bar_fill,
     detect_shake_button,
+    render_detection_diagnostic,
     shake_spot_white_pixels,
 )
 from .webhook import DiscordWebhookNotifier
@@ -74,6 +79,7 @@ class TelemetrySnapshot:
     shake_blocked: int = 0
     shake_method: str = ""
     special_status: str = ""
+    progress_pct: Optional[float] = None
 
 
 class MacroEngine:
@@ -137,6 +143,9 @@ class MacroEngine:
         self._shake_method: str = ""
         self._pre_cast_shake_frame: Optional[np.ndarray] = None
         self._session_blocked_spots: list[tuple[int, int]] = []
+        self._progress_pct: Optional[float] = None
+        self._window_missing_since: Optional[float] = None
+        self._reconnect_launcher: Optional[Callable[[str], None]] = None
 
     def update_config(self, config: MacroConfig) -> None:
         with self._lock:
@@ -176,6 +185,8 @@ class MacroEngine:
             self._shake_method = ""
             self._pre_cast_shake_frame = None
             self._session_blocked_spots.clear()
+            self._progress_pct = None
+            self._window_missing_since = None
             self._special_status = ""
             self._next_reel_is_rhythm = False
             self._seed_rhythm_highway = None
@@ -210,6 +221,8 @@ class MacroEngine:
             self._shake_method = ""
             self._pre_cast_shake_frame = None
             self._session_blocked_spots.clear()
+            self._progress_pct = None
+            self._window_missing_since = None
             self._special_status = ""
             self._next_reel_is_rhythm = False
             self._seed_rhythm_highway = None
@@ -259,6 +272,42 @@ class MacroEngine:
             self._reel_durations.clear()
         self._log("Session stats reset")
 
+    def run_detection_test(self, out_path: str) -> Tuple[BarDetection, str, str]:
+        """
+        Capture a live frame from Roblox's reel & rhythm ROIs, run universal vision detection,
+        and save an annotated diagnostic PNG (inspired by Tideline's Test Detection tool).
+        """
+        cfg = self._config
+        win_rect = self._resolve_window_and_rois() or self._capturer.get_primary_screen_rect()
+        reel_rect = cfg.reel_roi.to_rect(win_rect)
+        rhythm_rect = cfg.rhythm_roi.to_rect(win_rect)
+        reel_frame = self._capturer.grab(reel_rect)
+        det = detect_minigame_bar(reel_frame, cfg.colors)
+        prog = (
+            detect_progress_bar_fill(reel_frame, det.band_rows, det.track_left, det.track_right)
+            if det.active
+            else None
+        )
+        rhythm_active = False
+        if not det.active:
+            try:
+                hw = detect_rhythm_highway(
+                    self._capturer.grab(rhythm_rect),
+                    upscroll=cfg.special_rods.rhythm_upscroll,
+                )
+                rhythm_active = hw.active
+            except Exception:
+                rhythm_active = False
+        summary = render_detection_diagnostic(
+            reel_frame,
+            det,
+            out_path=out_path,
+            progress=prog,
+            rhythm_active=rhythm_active,
+        )
+        self._log(f"Detection test: {summary}")
+        return det, summary, out_path
+
     def snapshot(self) -> TelemetrySnapshot:
         with self._lock:
             running = self.is_running()
@@ -298,6 +347,7 @@ class MacroEngine:
                 shake_blocked=self._shake_blocked,
                 shake_method=self._shake_method,
                 special_status=self._special_status,
+                progress_pct=self._progress_pct,
             )
 
     def _log(self, msg: str) -> None:
@@ -362,6 +412,47 @@ class MacroEngine:
             self._shake_rect = cfg.shake_roi.to_rect(win_rect)
         return win_rect
 
+    def _maybe_auto_reconnect(self) -> None:
+        """Rejoin a configured Roblox private server URL if Roblox closes for > reconnect_after_s."""
+        cfg = self._config
+        url = str(cfg.utilities.private_server_url or "").strip()
+        if not is_safe_roblox_server_url(url):
+            self._window_missing_since = None
+            return
+        try:
+            still_open = self._input.is_window_open(cfg.window_title)
+        except Exception:
+            still_open = True
+        if still_open:
+            self._window_missing_since = None
+            return
+        now = time.monotonic()
+        if self._window_missing_since is None:
+            self._window_missing_since = now
+            return
+        wait_s = (
+            max(0.05, float(cfg.utilities.reconnect_after_s))
+            if self._reconnect_launcher is not None
+            else max(5.0, float(cfg.utilities.reconnect_after_s))
+        )
+        if (now - self._window_missing_since) >= wait_s:
+            self._window_missing_since = None
+            self._log("Roblox closed — launching private server reconnect link")
+            self._webhook.send_embed_async(
+                title="Auto-Reconnect Triggered",
+                description="Roblox window closed — launching your private server link.",
+                color=0x38BDF8,
+            )
+            try:
+                if self._reconnect_launcher is not None:
+                    self._reconnect_launcher(url)
+                elif sys.platform == "win32" and hasattr(os, "startfile"):
+                    os.startfile(url)
+            except Exception as exc:
+                self._log(f"Reconnect launch failed: {exc}")
+                return
+            self._sleep_interruptible(0.1 if self._reconnect_launcher is not None else 45.0)
+
     def _check_focus_and_pause(self) -> bool:
         if self._stop_event.is_set() or self._check_corner_failsafe():
             return False
@@ -382,9 +473,11 @@ class MacroEngine:
                         MacroState.WAITING_FOCUS,
                         f"Waiting for '{cfg.window_title}' window focus...",
                     )
+            self._maybe_auto_reconnect()
             time.sleep(0.1)
             return False
 
+        self._window_missing_since = None
         return True
 
     def _run_startup_setup(self) -> bool:
@@ -1175,10 +1268,25 @@ class MacroEngine:
         rod_mode = cfg.special_rods.rod_mode
         is_silly = rod_mode == "Silly Fun Happy"
         perfect_catch = rod_mode == "Castbound / Oath"
+        use_space = str(cfg.pd.reel_input).strip().lower() == "space"
         allow_auto_invert = (cfg.special_rods.auto_invert_detect or rod_mode == "Dreambreaker") and (
             rod_mode != "Lullaby"
         )
-        coord = SpecialRodCoordinator(cfg.special_rods, win_rect, reel_rect)
+        coord = SpecialRodCoordinator(
+            cfg.special_rods, win_rect, reel_rect, reel_input=cfg.pd.reel_input
+        )
+
+        steering_held = False
+
+        def _steer(hold: bool) -> None:
+            nonlocal steering_held
+            if use_space:
+                if hold != steering_held:
+                    self._input.set_key("space", hold)
+                    steering_held = hold
+            else:
+                self._input.set_mouse_left(hold)
+                steering_held = hold
 
         # Seed initial temporal lock from bite-confirmation frame when geometry matches
         locked_band: Optional[Tuple[int, int]] = None
@@ -1187,6 +1295,13 @@ class MacroEngine:
         prev_bar_width: Optional[float] = None
         prev_track_bounds: Optional[Tuple[float, float]] = None
         locked_style: Optional[str] = None
+        scenery_frame_0: Optional[np.ndarray] = None
+        scenery_band_0: Optional[Tuple[int, int]] = None
+        static_ignore_cols: Optional[np.ndarray] = None
+        progress_samples = 0
+        last_progress = 0.0
+        peak_progress = 0.0
+        active_frames = 0
         with self._lock:
             seed = self._last_detection
             if seed is not None and seed.active:
@@ -1211,6 +1326,7 @@ class MacroEngine:
                     prev_track_bounds = (seed.track_left, seed.track_right)
                 if seed.bar_style:
                     locked_style = seed.bar_style
+            self._progress_pct = None
             self._special_status = "" if rod_mode == "Auto" else rod_mode
             self._set_state(
                 MacroState.REELING,
@@ -1245,10 +1361,40 @@ class MacroEngine:
                     prev_bar_width=prev_bar_width,
                     prev_track_bounds=None if is_silly else prev_track_bounds,
                     locked_style=None if is_silly else locked_style,
+                    static_ignore_cols=None if is_silly else static_ignore_cols,
                 )
+
+                # User-configured Spot + Color action triggers run throughout active reeling
+                if coord.has_custom_triggers():
+                    for trig_key, trig_label in coord.check_custom_triggers(self._capturer, win_rect):
+                        self._fire_special_action(trig_key)
+                        self._log(f"Custom trigger fired: {trig_label} ({trig_key})")
 
                 if det.active:
                     last_seen_bar = loop_start
+                    active_frames += 1
+
+                    # Build 2-frame verified static scenery ignore mask right after initial lock
+                    if (
+                        not is_silly
+                        and static_ignore_cols is None
+                        and det.band_rows is not None
+                        and det.bar_left is not None
+                        and det.bar_right is not None
+                    ):
+                        if scenery_frame_0 is None:
+                            scenery_frame_0 = frame.copy()
+                            scenery_band_0 = det.band_rows
+                        elif scenery_band_0 == det.band_rows:
+                            static_ignore_cols = compute_static_scenery_mask(
+                                scenery_frame_0,
+                                frame,
+                                det.band_rows,
+                                det.bar_left,
+                                det.bar_right,
+                            )
+                            scenery_frame_0 = None
+
                     if det.band_rows is not None and not is_silly:
                         locked_band = det.band_rows
                     if det.fish_x is not None:
@@ -1267,6 +1413,19 @@ class MacroEngine:
                         prev_track_bounds = (det.track_left, det.track_right)
                     if det.bar_style:
                         locked_style = det.bar_style
+
+                    # Sample progress bar every 2nd active frame for real catch vs escape verification
+                    if cfg.utilities.progress_catch_verify and (active_frames % 2 == 1):
+                        prog = detect_progress_bar_fill(
+                            frame, det.band_rows, det.track_left, det.track_right
+                        )
+                        if prog is not None:
+                            progress_samples += 1
+                            last_progress = prog
+                            if prog > peak_progress:
+                                peak_progress = prog
+                            with self._lock:
+                                self._progress_pct = prog
 
                     upper_bgr = None
                     upper_rect = None
@@ -1299,7 +1458,7 @@ class MacroEngine:
 
                     post = coord.post_control(
                         pd_want_hold=decision.hold_left_mouse,
-                        currently_holding=self._input.mouse_is_down,
+                        currently_holding=steering_held if use_space else self._input.mouse_is_down,
                         error_px=decision.error_px,
                         bar_width=det.bar_width,
                         dt=dt,
@@ -1307,8 +1466,10 @@ class MacroEngine:
                     )
                     if post.overridden:
                         self._controller.notify_actual_hold(post.hold_left_mouse)
-                    self._input.set_mouse_left(post.hold_left_mouse)
+                    _steer(post.hold_left_mouse)
 
+                    if pre.fire_lullaby_click:
+                        self._input.pulse_left_click()
                     if pre.fire_special_key:
                         self._fire_special_action(cfg.special_rods.special_action_key)
                     if pre.click_screen_pos is not None:
@@ -1343,7 +1504,20 @@ class MacroEngine:
                         self._last_detection = det
                     lost_ms = (loop_start - last_seen_bar) * 1000.0
                     if lost_ms >= cfg.timing.bar_lost_timeout_ms:
-                        self._log("Minigame completed")
+                        if (
+                            cfg.utilities.progress_catch_verify
+                            and progress_samples >= 3
+                            and last_progress <= 0.18
+                            and peak_progress < 0.85
+                        ):
+                            with self._lock:
+                                self._lost += 1
+                            self._log(f"Fish escaped (progress drained to {last_progress:.0%})")
+                            return False
+                        if progress_samples >= 1:
+                            self._log(f"Minigame completed (progress {peak_progress:.0%})")
+                        else:
+                            self._log("Minigame completed")
                         return True
                     # Bridge transient VFX flashes (lasers/slashes/QTE) with controller occlusion coasting
                     coast_limit = min(float(cfg.pd.occlusion_hold_ms), cfg.timing.bar_lost_timeout_ms * 0.75)
@@ -1357,7 +1531,7 @@ class MacroEngine:
                             auto_invert_detect=False,
                             perfect_catch_mode=perfect_catch,
                         )
-                        self._input.set_mouse_left(decision.hold_left_mouse)
+                        _steer(decision.hold_left_mouse)
                         with self._lock:
                             self._last_decision = decision
                     elif lost_ms >= 220.0:
@@ -1387,3 +1561,4 @@ class MacroEngine:
             self._input.release_all()
             with self._lock:
                 self._special_status = ""
+                self._progress_pct = None
