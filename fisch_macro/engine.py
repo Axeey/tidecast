@@ -18,19 +18,24 @@ from .config import MacroConfig, Rect, is_safe_roblox_server_url
 from .controller import ControlDecision, PredictivePDController
 from .input_driver import InputDriver
 from .special_rods import (
+    LullabyMetronomeTracker,
+    RadialVinylQTESolver,
     RhythmHighway,
     SpecialRodCoordinator,
     TranquilityRhythmSolver,
+    ZodiacWheelSolver,
     detect_rhythm_highway,
     parse_rhythm_keys,
 )
 from .vision import (
     BarDetection,
+    RodIdentification,
     compute_static_scenery_mask,
     detect_cast_fill,
     detect_minigame_bar,
     detect_progress_bar_fill,
     detect_shake_button,
+    identify_rod_from_capture,
     render_detection_diagnostic,
     shake_spot_white_pixels,
 )
@@ -80,6 +85,7 @@ class TelemetrySnapshot:
     shake_method: str = ""
     special_status: str = ""
     progress_pct: Optional[float] = None
+    test_banner: str = ""
 
 
 class MacroEngine:
@@ -144,6 +150,7 @@ class MacroEngine:
         self._pre_cast_shake_frame: Optional[np.ndarray] = None
         self._session_blocked_spots: list[tuple[int, int]] = []
         self._progress_pct: Optional[float] = None
+        self._test_banner: str = ""
         self._window_missing_since: Optional[float] = None
         self._reconnect_launcher: Optional[Callable[[str], None]] = None
 
@@ -272,41 +279,209 @@ class MacroEngine:
             self._reel_durations.clear()
         self._log("Session stats reset")
 
-    def run_detection_test(self, out_path: str) -> Tuple[BarDetection, str, str]:
+    def set_test_banner(self, message: str) -> None:
+        """Set or clear a live Test Detection status banner shown on the floating in-game HUD."""
+        with self._lock:
+            self._test_banner = str(message or "").strip()
+
+    def run_rod_detection_test(
+        self,
+        out_path: str,
+        *,
+        scan_frames: int = 10,
+        sample_interval_s: float = 0.065,
+    ) -> Tuple[BarDetection, RodIdentification, str]:
         """
-        Capture a live frame from Roblox's reel & rhythm ROIs, run universal vision detection,
-        and save an annotated diagnostic PNG (inspired by Tideline's Test Detection tool).
+        Capture a short burst of live frames from Roblox's reel, upper watchband & rhythm ROIs,
+        lock onto the cleanest minigame bar frame, identify the equipped rod / bar style /
+        estimated Control stat, save an annotated diagnostic PNG, and return (det, rod_id, out_path).
         """
         cfg = self._config
         win_rect = self._resolve_window_and_rois() or self._capturer.get_primary_screen_rect()
         reel_rect = cfg.reel_roi.to_rect(win_rect)
         rhythm_rect = cfg.rhythm_roi.to_rect(win_rect)
-        reel_frame = self._capturer.grab(reel_rect)
-        det = detect_minigame_bar(reel_frame, cfg.colors)
+
+        n_frames = max(1, int(scan_frames))
+        dt = max(0.016, float(sample_interval_s)) if sample_interval_s > 0.0 else (1.0 / 60.0)
+
+        lullaby_tracker = LullabyMetronomeTracker()
+        vinyl_solver = RadialVinylQTESolver()
+        zodiac_solver = ZodiacWheelSolver()
+
+        best_score = -1.0
+        best_frame: Optional[np.ndarray] = None
+        best_det = BarDetection(
+            active=False,
+            fish_x=None,
+            bar_left=None,
+            bar_right=None,
+            bar_center=None,
+            bar_width=0.0,
+            track_coverage=0.0,
+        )
+        last_frame: Optional[np.ndarray] = None
+
+        prev_bw: Optional[float] = None
+        prev_bc: Optional[float] = None
+        prev_fx: Optional[float] = None
+        prev_tb: Optional[Tuple[float, float]] = None
+        locked_band: Optional[Tuple[int, int]] = None
+
+        lullaby_hits = 0
+        lullaby_pend_xs: list[float] = []
+        vinyl_hits = 0
+        zodiac_hits = 0
+        rhythm_hits = 0
+        center_emblem_hits = 0
+
+        for idx in range(n_frames):
+            reel_frame = self._capturer.grab(reel_rect)
+            last_frame = reel_frame
+            det = detect_minigame_bar(
+                reel_frame,
+                cfg.colors,
+                prev_bar_width=prev_bw,
+                prev_bar_center=prev_bc,
+                prev_fish_x=prev_fx,
+                prev_track_bounds=prev_tb,
+                locked_band=locked_band,
+            )
+
+            if det.active:
+                prev_bw = det.bar_width
+                prev_bc = det.bar_center
+                prev_fx = det.fish_x
+                if det.track_left is not None and det.track_right is not None:
+                    prev_tb = (det.track_left, det.track_right)
+                if det.band_rows is not None:
+                    locked_band = det.band_rows
+
+                # Score frame quality (prefer full unsplit bar with fish detected & away from center emblem)
+                sc = float(det.bar_width) * (0.6 + 0.4 * float(det.track_coverage))
+                if det.fish_x is not None:
+                    sc += 45.0
+                    if det.bar_center is not None and abs(det.fish_x - det.bar_center) >= max(14.0, det.bar_width * 0.14):
+                        sc += 25.0
+                if sc > best_score:
+                    best_score = sc
+                    best_frame = reel_frame.copy()
+                    best_det = det
+
+                # Quick check for Black Fairy permanent center cross emblem across burst frames
+                if det.bar_style == "custom" and det.band_rows and det.bar_left is not None and det.bar_right is not None:
+                    probe = identify_rod_from_capture(reel_frame, det)
+                    if probe.rod_mode == "Black Fairy":
+                        center_emblem_hits += 1
+
+                # Inspect upper watchband above the bar for special minigame signatures (Lullaby / Vinyl / Zodiac)
+                if n_frames >= 2:
+                    h_up = max(48, int(round(win_rect.height * 0.22)))
+                    anchor_b = (
+                        reel_rect.top + max(4, det.band_rows[0] - 4)
+                        if (det.band_rows is not None and det.band_rows[0] > 4)
+                        else reel_rect.top + int(round(reel_rect.height * 0.45))
+                    )
+                    up_bot = max(win_rect.top + 36, min(win_rect.bottom, anchor_b))
+                    up_top = max(win_rect.top, up_bot - h_up)
+                    up_rect = Rect(left=reel_rect.left, top=up_top, width=reel_rect.width, height=max(32, up_bot - up_top))
+                    try:
+                        upper_bgr = self._capturer.grab(up_rect)
+                        bh_hint = (det.band_rows[1] - det.band_rows[0] + 1) if det.band_rows else None
+                        mst = lullaby_tracker.update(upper_bgr, dt, bar_height=bh_hint)
+                        if mst.active and len(mst.beat_zones) >= 2 and mst.pendulum_x is not None:
+                            lullaby_hits += 1
+                            lullaby_pend_xs.append(float(mst.pendulum_x))
+                        vinyl_solver.update(upper_bgr, dt)
+                        if getattr(vinyl_solver, "_ring_geom", None) is not None:
+                            vinyl_hits += 1
+                        z_pos, _ = zodiac_solver.step(upper_bgr, up_rect, reel_frame, reel_rect, dt)
+                        if z_pos is not None:
+                            zodiac_hits += 1
+                    except Exception:
+                        pass
+            else:
+                try:
+                    hw = detect_rhythm_highway(
+                        self._capturer.grab(rhythm_rect),
+                        upscroll=cfg.special_rods.rhythm_upscroll,
+                    )
+                    if hw.active:
+                        rhythm_hits += 1
+                except Exception:
+                    pass
+
+            if idx + 1 < n_frames and sample_interval_s > 0.0:
+                time.sleep(sample_interval_s)
+
+        chosen_frame = best_frame if best_frame is not None else last_frame
+        if chosen_frame is None:
+            chosen_frame = self._capturer.grab(reel_rect)
+
         prog = (
-            detect_progress_bar_fill(reel_frame, det.band_rows, det.track_left, det.track_right)
-            if det.active
+            detect_progress_bar_fill(
+                chosen_frame, best_det.band_rows, best_det.track_left, best_det.track_right
+            )
+            if best_det.active
             else None
         )
-        rhythm_active = False
-        if not det.active:
-            try:
-                hw = detect_rhythm_highway(
-                    self._capturer.grab(rhythm_rect),
-                    upscroll=cfg.special_rods.rhythm_upscroll,
-                )
-                rhythm_active = hw.active
-            except Exception:
-                rhythm_active = False
-        summary = render_detection_diagnostic(
-            reel_frame,
-            det,
+        rhythm_active = (not best_det.active) and (rhythm_hits >= 1)
+        pend_sweep = (max(lullaby_pend_xs) - min(lullaby_pend_xs)) if len(lullaby_pend_xs) >= 2 else 0.0
+        lullaby_active = (
+            center_emblem_hits == 0
+            and best_det.bar_style != "custom"
+            and lullaby_hits >= (2 if n_frames >= 4 else 1)
+            and pend_sweep >= 35.0
+        )
+        vinyl_active = vinyl_hits >= (3 if n_frames >= 5 else 2)
+        zodiac_active = zodiac_hits >= 1
+
+        rod_id = identify_rod_from_capture(
+            chosen_frame,
+            best_det,
+            progress=prog,
+            rhythm_active=rhythm_active,
+            lullaby_active=lullaby_active,
+            vinyl_active=vinyl_active,
+            zodiac_active=zodiac_active,
+            has_center_emblem_hint=(center_emblem_hits >= 1),
+        )
+        rod_id.png_path = out_path
+
+        diag_line = render_detection_diagnostic(
+            chosen_frame,
+            best_det,
             out_path=out_path,
             progress=prog,
             rhythm_active=rhythm_active,
+            rod_label=rod_id.rod_name if rod_id.detected else "",
         )
-        self._log(f"Detection test: {summary}")
-        return det, summary, out_path
+
+        with self._lock:
+            self._last_detection = best_det
+            if rod_id.detected:
+                pct_str = f" ({int(round(rod_id.bar_ratio * 100))}%)" if rod_id.bar_ratio > 0 else ""
+                self._detected_rod = f"{rod_id.rod_name}{pct_str}"
+
+        self._log(f"Rod test: {rod_id.summary} [{diag_line}]")
+        return best_det, rod_id, out_path
+
+    def run_detection_test(self, out_path: str) -> Tuple[BarDetection, str, str]:
+        """
+        Capture a single diagnostic snapshot and return (detection, status_line, out_path).
+        """
+        det, rod_id, saved = self.run_rod_detection_test(
+            out_path, scan_frames=1, sample_interval_s=0.0
+        )
+        if det.active:
+            line = (
+                f"LOCKED [{rod_id.rod_name}]  bar={det.bar_ratio * 100:.0f}% ({det.bar_width:.0f}px)"
+                f"  fish={'%.0fpx' % det.fish_x if det.fish_x is not None else 'none'}"
+                f"  track={det.track_width:.0f}px"
+                + (f"  prog={rod_id.progress_pct * 100:.0f}%" if rod_id.progress_pct is not None else "")
+            )
+        else:
+            line = rod_id.summary
+        return det, line, saved
 
     def snapshot(self) -> TelemetrySnapshot:
         with self._lock:
@@ -348,6 +523,7 @@ class MacroEngine:
                 shake_method=self._shake_method,
                 special_status=self._special_status,
                 progress_pct=self._progress_pct,
+                test_banner=self._test_banner,
             )
 
     def _log(self, msg: str) -> None:

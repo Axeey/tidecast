@@ -3206,6 +3206,126 @@ class TestTidelineCoreUpgrades(unittest.TestCase):
             self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"), "Output must be a valid PNG file")
             self.assertGreater(len(raw), 500)
 
+    def test_rod_identification_classic_custom_and_special_rods(self) -> None:
+        from fisch_macro.vision import identify_rod_from_capture
+
+        colors = VisionColors()
+
+        # 1. Classic Narrow (12% -> Predict), Balanced (22% -> Hybrid), Wide (35% -> Spam)
+        for bw_px, exp_name, exp_track, exp_ctrl in [
+            (72, "Narrow Classic Rod", "Predict", -0.18),
+            (132, "Balanced Classic Rod", "Hybrid", -0.08),
+            (210, "Wide Classic Rod", "Spam", 0.05),
+        ]:
+            f = make_minigame_frame(width=600, height=120, bar_center=300.0, bar_width=bw_px, fish_x=340.0, colors=colors)
+            det = detect_minigame_bar(f, colors)
+            self.assertTrue(det.active)
+            rid = identify_rod_from_capture(f, det)
+            self.assertTrue(rid.detected)
+            self.assertEqual(rid.rod_name, exp_name, f"bw={bw_px}: {rid}")
+            self.assertEqual(rid.recommended_tracking, exp_track)
+            self.assertIsNotNone(rid.est_control)
+            self.assertAlmostEqual(rid.est_control, exp_ctrl, delta=0.04)
+
+        # 2. Black Fairy Rod: dark matte custom bar + permanent bright center cross emblem
+        bf = np.full((120, 720, 3), (38, 30, 24), dtype=np.uint8)
+        bf[42:72, 110:610] = (28, 30, 36)
+        bf[42:44, 110:610] = (145, 145, 155)
+        bf[70:72, 110:610] = (145, 145, 155)
+        bf[44:70, 260:430] = (38, 40, 44)  # dark matte bar [260..430], center=345
+        bf[42:72, 259:261] = (225, 225, 232)
+        bf[42:72, 429:431] = (225, 225, 232)
+        bf[46:68, 343:348] = (232, 232, 238)  # permanent bright center cross emblem
+        bf[42:72, 505:510] = (240, 220, 120)  # fish away from center
+        det_bf = detect_minigame_bar(bf, colors)
+        self.assertTrue(det_bf.active)
+        rid_bf = identify_rod_from_capture(bf, det_bf)
+        self.assertTrue(rid_bf.detected)
+        self.assertEqual(rid_bf.rod_name, "Black Fairy Rod")
+        self.assertEqual(rid_bf.rod_mode, "Black Fairy")
+        self.assertEqual(rid_bf.recommended_profile, "Black Fairy (Soul Judgement)")
+
+        # 3. Colored custom rod (Crimson)
+        crim = np.full((120, 720, 3), (36, 30, 24), dtype=np.uint8)
+        crim[42:72, 110:610] = (30, 32, 38)
+        crim[42:44, 110:610] = (145, 145, 155)
+        crim[70:72, 110:610] = (145, 145, 155)
+        crim[44:70, 270:420] = (45, 48, 210)  # BGR crimson (R=210, G=48, B=45)
+        crim[42:72, 269:271] = (235, 180, 180)
+        crim[42:72, 419:421] = (235, 180, 180)
+        crim[42:72, 500:505] = (245, 245, 250)
+        det_c = detect_minigame_bar(crim, colors)
+        self.assertTrue(det_c.active)
+        rid_c = identify_rod_from_capture(crim, det_c)
+        self.assertEqual(rid_c.rod_name, "Crimson Custom Rod")
+
+        # 4. Special minigame overrides (Tranquility 4K, Lullaby, Record Breaker, Stellarwave)
+        empty_det = BarDetection(
+            active=False,
+            fish_x=None,
+            bar_left=None,
+            bar_right=None,
+            bar_center=None,
+            bar_width=0.0,
+            track_coverage=0.0,
+        )
+        rid_tr = identify_rod_from_capture(bf, empty_det, rhythm_active=True)
+        self.assertTrue(rid_tr.detected)
+        self.assertEqual(rid_tr.rod_mode, "Tranquility")
+        rid_lu = identify_rod_from_capture(bf, det_bf, lullaby_active=True)
+        self.assertEqual(rid_lu.rod_mode, "Lullaby")
+        rid_none = identify_rod_from_capture(bf, empty_det)
+        self.assertFalse(rid_none.detected)
+
+    def test_engine_multiframe_rod_detection_burst_and_hud_banner(self) -> None:
+        cfg = MacroConfig()
+        win = Rect(0, 0, 1000, 750)
+        reel_r = cfg.reel_roi.to_rect(win)
+
+        class _LullabyBurstCap:
+            def __init__(self) -> None:
+                self.step = 0
+
+            def get_primary_screen_rect(self) -> Rect:
+                return win
+
+            def grab(self, rect: Rect) -> np.ndarray:
+                if rect == reel_r:
+                    self.step += 1
+                    return make_minigame_frame(
+                        width=rect.width, height=rect.height, bar_center=360.0, bar_width=185, fish_x=420.0, colors=cfg.colors
+                    )
+                # Upper watchband: Lullaby metronome with 2 white beat squares + moving pendulum
+                up = np.full((rect.height, rect.width, 3), (36, 40, 52), dtype=np.uint8)
+                cy = rect.height // 2
+                up[cy - 10 : cy + 10, 240:275] = (248, 248, 250)
+                up[cy - 10 : cy + 10, 445:480] = (248, 248, 250)
+                px = 260 + (self.step * 26) % 210
+                up[cy - 16 : cy + 16, px : px + 5] = (20, 22, 26)
+                return up
+
+            def close(self) -> None:
+                pass
+
+        drv = MockInputDriver(window_rect=win, focused=True)
+        eng = MacroEngine(cfg, _LullabyBurstCap(), drv)
+        eng.set_test_banner("Test Detection · 5s")
+        self.assertEqual(eng.snapshot().test_banner, "Test Detection · 5s")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_png = Path(tmp) / "rod_test.png"
+            det, rod_id, saved = eng.run_rod_detection_test(str(out_png), scan_frames=6, sample_interval_s=0.0)
+            self.assertTrue(det.active)
+            self.assertTrue(rod_id.detected)
+            self.assertEqual(rod_id.rod_name, "Lullaby Rod")
+            self.assertEqual(rod_id.rod_mode, "Lullaby")
+            self.assertEqual(saved, str(out_png))
+            self.assertTrue(out_png.exists())
+            self.assertIn("Lullaby Rod", eng.snapshot().detected_rod)
+
+        eng.set_test_banner("")
+        self.assertEqual(eng.snapshot().test_banner, "")
+
 
 if __name__ == "__main__":
     unittest.main()

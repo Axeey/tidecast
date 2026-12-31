@@ -11,7 +11,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
-from PIL import ImageTk
+from PIL import Image, ImageTk
 
 try:
     import customtkinter as ctk
@@ -46,9 +46,11 @@ from ..updater import (
     relaunch_app,
 )
 from ..vision import (
+    RodIdentification,
     detect_minigame_bar,
     detect_progress_bar_fill,
     detect_shake_button,
+    identify_rod_from_capture,
     render_detection_diagnostic,
 )
 from ..webhook import DiscordWebhookNotifier
@@ -764,7 +766,7 @@ class MacroApp:
         det_btn_wrap.pack(fill="x", padx=18, pady=(4, 6))
         self._test_det_btn = self._action_btn(
             det_btn_wrap,
-            "Test Detection  ·  PNG",
+            "Test Detection  (5s)",
             command=self._run_detection_test_now,
             bg=ACCENT_TINT,
             hover="#261F3D",
@@ -1418,13 +1420,13 @@ class MacroApp:
         ).pack(side="right", pady=4)
         self._test_vision_btn = self._action_btn(
             hdr,
-            "Test Vision",
-            command=self._test_vision_now,
+            "Test Rod (5s)",
+            command=self._run_detection_test_now,
             bg=ACCENT_TINT,
             hover=BG_SURFACE_HOVER,
             fg=ACCENT,
             border=ACCENT_BORDER,
-            width=98,
+            width=106,
             height=34,
         )
         self._test_vision_btn.pack(side="right", padx=(0, 7), pady=4)
@@ -2486,8 +2488,14 @@ class MacroApp:
             )
             self.push_log(f"Test Vision: no active bar found in {source_label} ROI ({roi_rect.width}x{roi_rect.height})")
 
-    def _run_detection_test_now(self) -> None:
-        """Countdown 3s so the user can focus Roblox, capture a diagnostic PNG, and report lock status."""
+    def _run_detection_test_now(self, countdown_s: int = 5) -> None:
+        """
+        Tideline-inspired 5-second live rod detection test:
+          1. Counts down 5s while focusing Roblox (live countdown shown in-app AND on floating HUD).
+          2. Runs a multi-frame burst scan of the minigame bar, upper watchband & rhythm highway.
+          3. Identifies the rod / bar style / estimated Control stat, saves debug_detection.png,
+             and opens a clean preview dialog with 1-click Apply Rod Settings.
+        """
         if self._detect_test_busy:
             return
         self._detect_test_busy = True
@@ -2498,62 +2506,290 @@ class MacroApp:
         except Exception:
             pass
 
-        def _tick(rem: int) -> None:
-            if rem > 0:
-                if hasattr(self, "_test_det_btn"):
+        def _set_btn_text(sess_txt: str, cal_txt: str) -> None:
+            for attr, txt in (("_test_det_btn", sess_txt), ("_test_vision_btn", cal_txt)):
+                btn = getattr(self, attr, None)
+                if btn is not None:
                     try:
-                        self._test_det_btn.configure(text=f"Scanning in {rem}s…")
+                        btn.configure(text=txt)
                     except Exception:
                         pass
-                self._sess_live_bar_var.set(f"Test Detection: switch to Roblox ({rem}s)…")
+
+        def _tick(rem: int) -> None:
+            if rem > 0:
+                _set_btn_text(f"Go to Roblox · {rem}s…", f"Testing {rem}s…")
+                self._sess_live_bar_var.set(f"Go to Roblox & reel a fish ({rem}s)…")
+                self.engine.set_test_banner(f"Test Detection · {rem}s (reel fish)")
                 self.root.after(1000, lambda r=rem - 1: _tick(r))
                 return
 
-            if hasattr(self, "_test_det_btn"):
-                try:
-                    self._test_det_btn.configure(text="Capturing…")
-                except Exception:
-                    pass
+            _set_btn_text("Scanning rod bar…", "Scanning…")
+            self._sess_live_bar_var.set("Scanning rod bar & special UI…")
+            self.engine.set_test_banner("Scanning rod bar…")
 
             def _worker() -> None:
                 try:
-                    det, summary, saved_path = self.engine.run_detection_test(out_path)
+                    det, rod_id, saved_path = self.engine.run_rod_detection_test(
+                        out_path, scan_frames=10, sample_interval_s=0.065
+                    )
                     err_txt = ""
                 except Exception as exc:
-                    det, summary, saved_path, err_txt = None, "", out_path, str(exc)
+                    det, rod_id, saved_path, err_txt = None, None, out_path, str(exc)
 
                 def _done() -> None:
                     self._detect_test_busy = False
-                    if hasattr(self, "_test_det_btn"):
-                        try:
-                            self._test_det_btn.configure(text="Test Detection  ·  PNG")
-                        except Exception:
-                            pass
-                    if err_txt:
+                    _set_btn_text("Test Detection  (5s)", "Test Rod (5s)")
+                    if err_txt or rod_id is None:
+                        self.engine.set_test_banner("")
                         self._sess_live_bar_var.set(f"Test error: {err_txt[:28]}")
                         self.push_log(f"Test Detection error: {err_txt}")
                         return
-                    short = summary if len(summary) <= 36 else summary[:35] + "…"
-                    self._sess_live_bar_var.set(short)
-                    self.push_log(f"Saved diagnostic snapshot: {saved_path}")
-                    if det is not None and det.active and hasattr(self, "_cal_hero_title_var"):
-                        self._cal_hero_title_var.set("●  Diagnostic Locked · debug_detection.png")
-                        self._cal_hero_title_lbl.configure(fg=GREEN)
-                        self._cal_hero_sub_var.set(summary)
-                    if sys.platform == "win32" and hasattr(os, "startfile"):
-                        try:
-                            os.startfile(saved_path)
-                        except Exception:
-                            pass
+
+                    if rod_id.detected:
+                        pct_tag = f" ({int(round(rod_id.bar_ratio * 100))}%)" if rod_id.bar_ratio > 0 else ""
+                        banner_ok = f"✓ {rod_id.rod_name}{pct_tag}"
+                        self.engine.set_test_banner(banner_ok)
+                        self._sess_live_bar_var.set(banner_ok[:36])
+                        self._active_prof_var.set(f"{rod_id.rod_name}{pct_tag}")
+                        if hasattr(self, "_cal_hero_title_var"):
+                            self._cal_hero_title_var.set(f"●  {rod_id.rod_name}{pct_tag}")
+                            self._cal_hero_title_lbl.configure(fg=GREEN)
+                            if HAS_CTK and hasattr(self, "_cal_hero_card"):
+                                self._cal_hero_card.configure(border_color="#24593C")
+                            self._cal_hero_sub_var.set(rod_id.details)
+                    else:
+                        self.engine.set_test_banner("✗ No rod bar found")
+                        self._sess_live_bar_var.set("No rod bar seen — try while reeling")
+                        if hasattr(self, "_cal_hero_title_var"):
+                            self._cal_hero_title_var.set("●  No Rod Bar Detected")
+                            self._cal_hero_title_lbl.configure(fg=AMBER)
+                            if HAS_CTK and hasattr(self, "_cal_hero_card"):
+                                self._cal_hero_card.configure(border_color="#594624")
+                            self._cal_hero_sub_var.set(rod_id.details)
+
+                    self.root.after(4200, lambda: self.engine.set_test_banner(""))
+                    self.push_log(f"Test Detection -> {rod_id.summary} (saved {saved_path})")
+                    self._show_rod_detection_dialog(rod_id)
 
                 try:
                     self.root.after(0, _done)
                 except Exception:
                     self._detect_test_busy = False
+                    self.engine.set_test_banner("")
 
-            threading.Thread(target=_worker, name="DetectionTest", daemon=True).start()
+            threading.Thread(target=_worker, name="RodDetectionTest", daemon=True).start()
 
-        _tick(3)
+        self.push_log(f"Test Detection started — switch to Roblox & reel a fish ({countdown_s}s countdown)...")
+        _tick(max(1, int(countdown_s)))
+
+    def _apply_detected_rod(self, rod_id: RodIdentification) -> None:
+        """Apply the rod mode & recommended profile identified by Test Detection and save config."""
+        if not rod_id.detected:
+            return
+        # Load matching built-in profile if available (preserves user's reel_input!)
+        matched_prof = None
+        for prof in self.profiles.list_profiles():
+            if prof.name == rod_id.recommended_profile:
+                matched_prof = prof
+                break
+        if matched_prof is not None:
+            self._apply_profile(matched_prof)
+        if rod_id.rod_mode in SPECIAL_ROD_MODES:
+            self.config.special_rods.rod_mode = rod_id.rod_mode
+            if hasattr(self, "_rod_mode_var"):
+                self._rod_mode_var.set(rod_id.rod_mode)
+            if hasattr(self, "_rod_mode_sub_var"):
+                self._rod_mode_sub_var.set(self._describe_rod_mode(rod_id.rod_mode))
+        if hasattr(self, "_active_prof_tag_var"):
+            tag = (
+                rod_id.rod_mode.upper()[:10]
+                if rod_id.rod_mode != "Auto"
+                else rod_id.recommended_tracking.upper()[:10]
+            )
+            self._active_prof_tag_var.set(tag)
+        self.engine.update_config(self.config)
+        save_config(self.config, self.config_path)
+        self.push_log(
+            f"Applied detected rod: {rod_id.rod_name} (mode={self.config.special_rods.rod_mode}, "
+            f"profile={self.config.active_profile})"
+        )
+
+    def _show_rod_detection_dialog(self, rod_id: RodIdentification) -> tk.Toplevel:
+        """Show a sleek matte-graphite modal with the captured rod bar preview & 1-click Apply."""
+        try:
+            self.root.deiconify()
+            self.root.lift()
+        except Exception:
+            pass
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("tidecast. — Rod Detection Result")
+        dlg.configure(bg=BG_MAIN)
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+
+        wrap = tk.Frame(dlg, bg=BG_MAIN)
+        wrap.pack(fill="both", expand=True, padx=18, pady=16)
+
+        # Header row: Detected Rod Title + Confidence Badge
+        hdr = tk.Frame(wrap, bg=BG_MAIN)
+        hdr.pack(fill="x", pady=(0, 10))
+        title_col = GREEN if rod_id.detected else AMBER
+        tk.Label(
+            hdr,
+            text=f"●  {rod_id.rod_name}",
+            bg=BG_MAIN,
+            fg=title_col,
+            font=("Segoe UI", 15, "bold"),
+        ).pack(side="left")
+
+        badge_bg = "#13291E" if rod_id.detected else "#2B2112"
+        badge_bd = "#24593C" if rod_id.detected else "#594624"
+        badge = self._card(hdr, bg=badge_bg, border=badge_bd, radius=6)
+        badge.pack(side="right")
+        tk.Label(
+            badge,
+            text=f"{rod_id.confidence.upper()} CONFIDENCE" if rod_id.detected else "NO LOCK",
+            bg=badge_bg,
+            fg=title_col,
+            font=("Consolas", 8, "bold"),
+        ).pack(padx=8, pady=3)
+
+        # Annotated Rod Bar Capture Preview Image
+        if rod_id.png_path and Path(rod_id.png_path).is_file():
+            try:
+                raw_img = Image.open(rod_id.png_path).convert("RGB")
+                max_w, max_h = 540, 175
+                scale = min(max_w / max(1, raw_img.width), max_h / max(1, raw_img.height), 1.0)
+                nw = max(120, int(round(raw_img.width * scale)))
+                nh = max(48, int(round(raw_img.height * scale)))
+                thumb = raw_img.resize((nw, nh), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(thumb)
+                dlg._preview_photo = photo  # keep reference alive
+                prev_card = self._card(wrap, bg=BG_WELL, border=BORDER, radius=8)
+                prev_card.pack(fill="x", pady=(0, 10))
+                tk.Label(prev_card, image=photo, bg=BG_WELL, bd=0).pack(padx=6, pady=6)
+            except Exception:
+                pass
+
+        # Measured Rod & Bar Stats Card
+        info_card = self._card(wrap, bg=BG_CARD, border=BORDER, radius=8)
+        info_card.pack(fill="x", pady=(0, 12))
+        info_in = tk.Frame(info_card, bg=BG_CARD)
+        info_in.pack(fill="x", padx=14, pady=10)
+
+        if rod_id.detected:
+            pct_str = f"{int(round(rod_id.bar_ratio * 100))}% ({rod_id.bar_width_px:.0f} / {rod_id.track_width_px:.0f} px)" if rod_id.bar_ratio > 0 else "4K Rhythm Highway"
+            ctrl_str = f"{rod_id.est_control:+.2f}" if rod_id.est_control is not None else "—"
+            prog_str = f"{int(round(rod_id.progress_pct * 100))}%" if rod_id.progress_pct is not None else "Not visible"
+            rows = [
+                ("Rod Bar Width", pct_str),
+                ("Est. Control Stat", ctrl_str),
+                ("Recommended Mode", f"{rod_id.rod_mode}  ·  {rod_id.recommended_profile}"),
+                ("Auto Tracking Tier", rod_id.recommended_tracking),
+                ("Progress Bar", prog_str),
+            ]
+            for lbl, val in rows:
+                r = tk.Frame(info_in, bg=BG_CARD)
+                r.pack(fill="x", pady=2)
+                tk.Label(r, text=lbl, bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 9), width=18, anchor="w").pack(side="left")
+                tk.Label(r, text=val, bg=BG_CARD, fg=TEXT, font=("Consolas", 9, "bold"), anchor="w").pack(side="left")
+
+            if rod_id.bar_rgb is not None:
+                r_col = tk.Frame(info_in, bg=BG_CARD)
+                r_col.pack(fill="x", pady=(4, 1))
+                tk.Label(r_col, text="Sampled Bar Color", bg=BG_CARD, fg=TEXT_DIM, font=("Segoe UI", 9), width=18, anchor="w").pack(side="left")
+                hex_c = f"#{rod_id.bar_rgb[0]:02X}{rod_id.bar_rgb[1]:02X}{rod_id.bar_rgb[2]:02X}"
+                tk.Canvas(r_col, width=16, height=16, bg=hex_c, highlightthickness=1, highlightbackground="#3A3F52").pack(side="left", padx=(0, 8))
+                tk.Label(
+                    r_col,
+                    text=f"{hex_c}  RGB{rod_id.bar_rgb}",
+                    bg=BG_CARD,
+                    fg=TEXT_SUB,
+                    font=("Consolas", 9),
+                ).pack(side="left")
+        else:
+            tk.Label(
+                info_in,
+                text=rod_id.details,
+                bg=BG_CARD,
+                fg=TEXT_SUB,
+                font=("Segoe UI", 10),
+                wraplength=490,
+                justify="left",
+            ).pack(anchor="w")
+
+        # Footer Action Buttons
+        btns = tk.Frame(wrap, bg=BG_MAIN)
+        btns.pack(fill="x")
+
+        self._action_btn(
+            btns,
+            "Close",
+            command=dlg.destroy,
+            bg=BG_CARD,
+            hover=BG_SURFACE,
+            fg=TEXT_SUB,
+            border=BORDER,
+            width=76,
+            height=32,
+        ).pack(side="right")
+
+        def _retry():
+            dlg.destroy()
+            self._run_detection_test_now(countdown_s=5)
+
+        self._action_btn(
+            btns,
+            "Retry (5s)",
+            command=_retry,
+            bg=BG_SURFACE,
+            hover=BG_SURFACE_HOVER,
+            fg=TEXT,
+            border=BORDER,
+            width=92,
+            height=32,
+        ).pack(side="right", padx=(0, 8))
+
+        if rod_id.png_path and Path(rod_id.png_path).is_file():
+            def _open_png():
+                if sys.platform == "win32" and hasattr(os, "startfile"):
+                    try:
+                        os.startfile(rod_id.png_path)
+                    except Exception:
+                        pass
+
+            self._action_btn(
+                btns,
+                "Open PNG",
+                command=_open_png,
+                bg=BG_SURFACE,
+                hover=BG_SURFACE_HOVER,
+                fg=ACCENT,
+                border=BORDER,
+                width=92,
+                height=32,
+            ).pack(side="left")
+
+        if rod_id.detected:
+            def _apply_and_close():
+                self._apply_detected_rod(rod_id)
+                dlg.destroy()
+
+            self._action_btn(
+                btns,
+                "Apply Rod Settings",
+                command=_apply_and_close,
+                bg=ACCENT,
+                hover=ACCENT_HOVER,
+                fg=ACCENT_DARK_TXT,
+                border=ACCENT,
+                width=148,
+                height=32,
+            ).pack(side="right", padx=(0, 8))
+
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        return dlg
 
     def _test_shake_now(self) -> None:
         """Grab one snapshot of shake_roi right now and verify whether tidecast locates the Shake button."""

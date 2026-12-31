@@ -119,7 +119,9 @@ def draw_hud_card(
         right_stat = f"{snap.success_rate:.0f}%" if snap.attempts > 0 else f"{snap.fps:0.0f} fps"
         c.create_text(width - 14, 62, anchor="e", text=right_stat, fill=ACCENT, font=("Segoe UI", 14, "bold"))
 
-    if snap.state == MacroState.REELING:
+    if snap.test_banner:
+        action_sub = snap.test_banner[:38]
+    elif snap.state == MacroState.REELING:
         if snap.special_status:
             action_sub = snap.special_status[:36]
         else:
@@ -136,7 +138,15 @@ def draw_hud_card(
             action_sub = "Vision click · scanning Shake ROI"
     else:
         action_sub = snap.last_event[:36]
-    sub_col = "#F59E0B" if (snap.decision and snap.decision.auto_inverted) else (ACCENT if (snap.state == MacroState.REELING and snap.special_status) else MUTED)
+    sub_col = (
+        "#38BDF8"
+        if snap.test_banner
+        else (
+            "#F59E0B"
+            if (snap.decision and snap.decision.auto_inverted)
+            else (ACCENT if (snap.state == MacroState.REELING and snap.special_status) else MUTED)
+        )
+    )
     c.create_text(14, 82, anchor="w", text=action_sub, fill=sub_col, font=("Segoe UI", 8, "bold" if sub_col != MUTED else "normal"))
 
     # Mini tracking rail (rounded well, mapped 1:1 to true detected track_left..track_right)
@@ -150,11 +160,24 @@ def draw_hud_card(
         and det.fish_x is not None
         and det.bar_left <= det.fish_x <= det.bar_right
     )
-    rail_outline = "#2A6046" if on_fish else ("#3F3466" if (det and det.active) else "#232531")
+    rail_outline = (
+        "#38BDF8"
+        if snap.test_banner
+        else ("#2A6046" if on_fish else ("#3F3466" if (det and det.active) else "#232531"))
+    )
     _rounded_rect(c, rx0, ry0, rx1, ry1, r=6, fill="#12131A", outline=rail_outline, width=1)
 
     reel_rect = snap.reel_rect
-    if det and det.active and reel_rect and reel_rect.width > 0:
+    if snap.test_banner and not (det and det.active and snap.state == MacroState.REELING):
+        c.create_text(
+            (rx0 + rx1) / 2.0,
+            (ry0 + ry1) / 2.0,
+            anchor="center",
+            text=f"●  {snap.test_banner[:30]}",
+            fill="#38BDF8",
+            font=("Segoe UI", 8, "bold"),
+        )
+    elif det and det.active and reel_rect and reel_rect.width > 0:
         if det.track_left is not None and det.track_width > 20.0:
             t_off = det.track_left
             t_w = det.track_width

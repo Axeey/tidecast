@@ -2513,19 +2513,255 @@ def detect_progress_bar_fill(
     return max(0.0, min(1.0, float(fill_run[1] + 1) / float(bar_w)))
 
 
+@dataclass
+class RodIdentification:
+    """Visual rod & bar-style classification captured by Test Detection (100% external screen-vision)."""
+
+    detected: bool
+    rod_name: str
+    rod_mode: str = "Auto"
+    recommended_profile: str = "Auto-Detect Rod"
+    recommended_tracking: str = "Auto"
+    bar_style: str = ""
+    bar_ratio: float = 0.0
+    bar_width_px: float = 0.0
+    track_width_px: float = 0.0
+    est_control: Optional[float] = None
+    bar_rgb: Optional[Tuple[int, int, int]] = None
+    fish_rgb: Optional[Tuple[int, int, int]] = None
+    progress_pct: Optional[float] = None
+    confidence: str = "Low"
+    summary: str = ""
+    details: str = ""
+    png_path: str = ""
+
+
+def identify_rod_from_capture(
+    frame_bgr: np.ndarray,
+    det: BarDetection,
+    *,
+    progress: Optional[float] = None,
+    rhythm_active: bool = False,
+    lullaby_active: bool = False,
+    vinyl_active: bool = False,
+    zodiac_active: bool = False,
+    has_center_emblem_hint: Optional[bool] = None,
+) -> RodIdentification:
+    """
+    Classify the equipped Fisch rod / bar style purely from the captured minigame bar
+    (and upper watchband minigame cues), computing bar width %, estimated Fisch Control stat,
+    sampled RGB colors, and recommended profile/mode.
+    """
+    if rhythm_active:
+        return RodIdentification(
+            detected=True,
+            rod_name="Tranquility Rod",
+            rod_mode="Tranquility",
+            recommended_profile="Tranquility Rod (4K Rhythm)",
+            recommended_tracking="Auto",
+            bar_style="rhythm_4k",
+            progress_pct=progress,
+            confidence="High",
+            summary="Detected: Tranquility Rod (4K Rhythm Highway)",
+            details="4-lane vertical rhythm highway detected · Mode: Tranquility (D/F/J/K)",
+        )
+
+    if not det.active or det.bar_left is None or det.bar_right is None:
+        return RodIdentification(
+            detected=False,
+            rod_name="No Rod Bar Detected",
+            rod_mode="Auto",
+            recommended_profile="Auto-Detect Rod",
+            recommended_tracking="Auto",
+            confidence="Low",
+            summary="No rod minigame bar visible during capture",
+            details="Switch into Roblox and start reeling a fish before the 5s countdown finishes.",
+        )
+
+    h, w = frame_bgr.shape[:2]
+    r0, r1 = det.band_rows if det.band_rows is not None else (0, max(1, h - 1))
+    r0 = max(0, min(h - 2, int(r0)))
+    r1 = max(r0 + 2, min(h - 1, int(r1)))
+    bl = max(0, min(w - 2, int(round(det.bar_left))))
+    br = max(bl + 2, min(w - 1, int(round(det.bar_right))))
+
+    # Sample bar interior away from outer borders
+    py0 = min(r1 - 1, r0 + 3) if (r1 - r0) >= 10 else r0 + 1
+    py1 = max(py0 + 1, r1 - 2) if (r1 - r0) >= 10 else r1
+    px0 = min(br - 1, bl + 4) if (br - bl) >= 12 else bl + 1
+    px1 = max(px0 + 1, br - 3) if (br - bl) >= 12 else br
+    patch = frame_bgr[py0:py1, px0:px1]
+
+    bar_rgb: Optional[Tuple[int, int, int]] = None
+    med_luma = 128.0
+    med_sat = 0.0
+    side_med_luma = 128.0
+    center_emblem = False
+
+    if patch.size >= 9:
+        flat_bgr = patch.reshape(-1, 3)
+        med_bgr = np.median(flat_bgr, axis=0)
+        br_r, br_g, br_b = int(round(float(med_bgr[2]))), int(round(float(med_bgr[1]))), int(round(float(med_bgr[0])))
+        bar_rgb = (br_r, br_g, br_b)
+        med_luma = 0.299 * br_r + 0.587 * br_g + 0.114 * br_b
+        med_sat = float(max(br_r, br_g, br_b) - min(br_r, br_g, br_b))
+
+        # Check for Black Fairy's permanent bright center cross emblem on dark matte bars
+        pw = patch.shape[1]
+        if pw >= 36:
+            c0, c1 = int(round(pw * 0.42)), int(round(pw * 0.58))
+            l_end = max(1, int(round(pw * 0.30)))
+            r_start = min(pw - 1, int(round(pw * 0.70)))
+            mid_strip = patch[:, c0:c1]
+            side_strip = np.concatenate([patch[:, :l_end], patch[:, r_start:]], axis=1)
+            side_med_luma = float(np.median(side_strip)) if side_strip.size else med_luma
+            mid_max = float(mid_strip.max()) if mid_strip.size else 0.0
+            mid_bright_cols = int(np.sum(mid_strip.max(axis=(0, 2)) >= 165)) if mid_strip.size else 0
+            # Treat center spike as permanent emblem when fish is away OR emblem spans >=10px wide (cross arms)
+            fish_away_from_center = (
+                det.fish_x is None
+                or det.bar_center is None
+                or abs(det.fish_x - det.bar_center) >= max(14.0, det.bar_width * 0.14)
+            )
+            wide_center_cross = mid_bright_cols >= 10 and mid_max >= 200.0 and side_med_luma <= 60.0
+            if (
+                (fish_away_from_center or wide_center_cross)
+                and side_med_luma <= 85.0
+                and mid_max >= max(160.0, side_med_luma + 105.0)
+            ):
+                center_emblem = True
+
+    if has_center_emblem_hint is True:
+        center_emblem = True
+
+    # Sample fish marker RGB if detected
+    fish_rgb: Optional[Tuple[int, int, int]] = None
+    if det.fish_x is not None:
+        fx = max(1, min(w - 2, int(round(det.fish_x))))
+        fpatch = frame_bgr[py0:py1, max(0, fx - 1) : min(w, fx + 2)]
+        if fpatch.size >= 3:
+            fmed = np.median(fpatch.reshape(-1, 3), axis=0)
+            fish_rgb = (int(round(float(fmed[2]))), int(round(float(fmed[1]))), int(round(float(fmed[0]))))
+
+    # Fisch base bar width is ~30% at Control 0.0 (+0.1 Control ~= +10% bar width)
+    ratio = max(0.0, min(1.0, float(det.bar_ratio)))
+    est_ctrl: Optional[float] = round(ratio - 0.30, 2) if ratio > 0.0 else None
+    pct = int(round(ratio * 100.0))
+
+    if ratio > 0.0 and ratio < 0.145:
+        width_tier = "Narrow"
+        rec_track = "Predict"
+        tier_profile = "Tryhard Rod (Predict)"
+    elif ratio >= 0.275:
+        width_tier = "Wide"
+        rec_track = "Spam"
+        tier_profile = "Onirifalx (Spam / High-Control)"
+    else:
+        width_tier = "Balanced"
+        rec_track = "Hybrid"
+        tier_profile = "Auto-Detect Rod"
+
+    # Classify exact rod / bar style
+    rod_mode = "Auto"
+    rec_profile = "Auto-Detect Rod"
+    confidence = "Medium"
+    extra_tip = ""
+
+    if lullaby_active:
+        rod_name = "Lullaby Rod"
+        rod_mode = "Lullaby"
+        rec_profile = "Lullaby Rod (Metronome)"
+        confidence = "High"
+        extra_tip = " · Metronome detected (tip: Space reel input frees M1)"
+    elif vinyl_active:
+        rod_name = "Record Breaker"
+        rod_mode = "Record Breaker"
+        rec_profile = "Record Breaker (Vinyl QTE)"
+        confidence = "High"
+        extra_tip = " · Spinning vinyl QTE detected"
+    elif zodiac_active:
+        rod_name = "Stellarwave Melody"
+        rod_mode = "Stellarwave"
+        rec_profile = "Stellarwave Melody (Zodiac)"
+        confidence = "High"
+        extra_tip = " · Zodiac Wheel icons detected"
+    elif det.bar_style == "custom" and side_med_luma <= 85.0 and med_sat <= 38.0 and center_emblem:
+        rod_name = "Black Fairy Rod"
+        rod_mode = "Black Fairy"
+        rec_profile = "Black Fairy (Soul Judgement)"
+        confidence = "High"
+        extra_tip = " · Dark guitar bar + center emblem"
+    elif det.bar_style == "classic" or (med_luma >= 175.0 and med_sat <= 36.0):
+        rod_name = f"{width_tier} Classic Rod"
+        rod_mode = "Auto"
+        rec_profile = tier_profile if width_tier != "Balanced" else "Auto-Detect Rod"
+        confidence = "High"
+    else:
+        # Colored / themed custom skin bar
+        r, g, b = bar_rgb if bar_rgb is not None else (120, 120, 120)
+        if med_luma <= 85.0 and med_sat <= 38.0:
+            style_label = "Dark Framed Custom Rod"
+        elif r >= 160 and g >= 120 and b <= 115 and (r - b) >= 45:
+            style_label = "Gold / Solar Custom Rod"
+        elif r >= 130 and (r - g) >= 36 and (r - b) >= 36:
+            style_label = "Crimson Custom Rod"
+        elif r >= 95 and b >= 110 and ((r + b) * 0.5 - g) >= 20:
+            style_label = "Violet / Astral Custom Rod"
+        elif b >= 120 and ((b - r) >= 24 or (g >= 140 and b >= 140)):
+            style_label = "Cyan / Frost Custom Rod"
+        elif g >= 110 and (g - r) >= 20 and (g - b) >= 16:
+            style_label = "Emerald Custom Rod"
+        else:
+            style_label = f"{width_tier} Custom Rod"
+        rod_name = style_label
+        rod_mode = "Auto"
+        rec_profile = "Auto-Detect Rod"
+        confidence = "Medium"
+
+    ctrl_str = f"Control {est_ctrl:+.2f}" if est_ctrl is not None else "Control —"
+    prog_str = f" · Prog {int(round(progress * 100))}%" if progress is not None else ""
+    rgb_str = f" · #{bar_rgb[0]:02X}{bar_rgb[1]:02X}{bar_rgb[2]:02X}" if bar_rgb is not None else ""
+
+    summary = f"Detected: {rod_name} ({pct}% bar · {ctrl_str})"
+    details = (
+        f"Bar {det.bar_width:.0f}px / {det.track_width:.0f}px ({pct}% · {width_tier}) · "
+        f"{ctrl_str} · Auto → {rec_track}{rgb_str}{prog_str}{extra_tip}"
+    )
+
+    return RodIdentification(
+        detected=True,
+        rod_name=rod_name,
+        rod_mode=rod_mode,
+        recommended_profile=rec_profile,
+        recommended_tracking=rec_track,
+        bar_style=det.bar_style or "bar",
+        bar_ratio=ratio,
+        bar_width_px=float(det.bar_width),
+        track_width_px=float(det.track_width),
+        est_control=est_ctrl,
+        bar_rgb=bar_rgb,
+        fish_rgb=fish_rgb,
+        progress_pct=progress,
+        confidence=confidence,
+        summary=summary,
+        details=details,
+    )
+
+
 def render_detection_diagnostic(
     frame_bgr: np.ndarray,
     det: BarDetection,
     out_path: str,
     progress: Optional[float] = None,
     rhythm_active: bool = False,
+    rod_label: str = "",
 ) -> str:
     """
     Save an annotated diagnostic PNG showing exactly what tidecast.'s vision locked onto:
       - Bright green box around detected catch bar [bar_left..bar_right]
       - Bright cyan vertical crosshair on fish_x
       - Purple vertical markers on track_left / track_right
-      - Status header strip with style, bar ratio, fish position, and progress %
+      - Status header strip with detected rod name, bar ratio, fish position, and progress %
     Inspired by Tideline's `debug_capture` tool.
     """
     if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 4 or frame_bgr.shape[1] < 4:
@@ -2568,8 +2804,9 @@ def render_detection_diagnostic(
             fx = int(round(det.fish_x))
             _vline(fx, max(0, r0 - 14), min(h - 1, r1 + 14), (56, 189, 248), thick=2)
 
+    tag_prefix = f"LOCKED [{rod_label}]" if rod_label else f"LOCKED [{det.bar_style or 'bar'}]"
     status_txt = (
-        f"LOCKED [{det.bar_style or 'bar'}]  bar={det.bar_ratio * 100:.0f}% ({det.bar_width:.0f}px)"
+        f"{tag_prefix}  bar={det.bar_ratio * 100:.0f}% ({det.bar_width:.0f}px)"
         f"  fish={'%.0fpx' % det.fish_x if det.fish_x is not None else 'none'}"
         f"  track={det.track_width:.0f}px"
         + (f"  prog={progress * 100:.0f}%" if progress is not None else "")
