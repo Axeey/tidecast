@@ -1,4 +1,4 @@
-"""NumPy-vectorized, skin-agnostic vision detection for Fisch minigame (classic + custom dark/colored rods), shake, and cast meter."""
+"""NumPy-vectorized, universal multi-rod vision detection for Fisch minigame (classic, dark framed, colored/neon/gradient/custom skins), shake, and cast meter."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ class BarDetection:
     track_width: float = 0.0
     bar_ratio: float = 0.0
     band_rows: Optional[Tuple[int, int]] = None  # Locked (r0, r1) inside ROI for 120 FPS tracking
+    bar_style: str = ""  # "classic", "custom", "colored", or ""
 
 
 @dataclass(frozen=True)
@@ -40,9 +41,14 @@ class ShakeDetection:
 
 def color_mask_bgr(frame_bgr: np.ndarray, spec: ColorSpec) -> np.ndarray:
     """Return 2D boolean mask where pixels match spec within per-channel tolerance."""
-    target = np.array(spec.bgr, dtype=np.int16)
-    diff = np.abs(frame_bgr.astype(np.int16) - target)
-    return np.all(diff <= spec.tolerance, axis=2)
+    tol = int(spec.tolerance)
+    b_lo, b_hi = max(0, spec.b - tol), min(255, spec.b + tol)
+    g_lo, g_hi = max(0, spec.g - tol), min(255, spec.g + tol)
+    r_lo, r_hi = max(0, spec.r - tol), min(255, spec.r + tol)
+    b = frame_bgr[:, :, 0]
+    g = frame_bgr[:, :, 1]
+    r = frame_bgr[:, :, 2]
+    return (b >= b_lo) & (b <= b_hi) & (g >= g_lo) & (g <= g_hi) & (r >= r_lo) & (r <= r_hi)
 
 
 def _largest_1d_run(
@@ -59,28 +65,23 @@ def _largest_1d_run(
     if active_idx.size == 0:
         return None
 
-    best_len = 0
-    best_span: Optional[Tuple[int, int]] = None
+    if active_idx.size == 1:
+        return (int(active_idx[0]), int(active_idx[0])) if min_len <= 1 else None
 
-    start = int(active_idx[0])
-    prev = start
-    for idx in active_idx[1:]:
-        idx_int = int(idx)
-        if idx_int - prev <= max_gap + 1:
-            prev = idx_int
-        else:
-            span_len = prev - start + 1
-            if span_len >= min_len and span_len > best_len:
-                best_len = span_len
-                best_span = (start, prev)
-            start = idx_int
-            prev = idx_int
+    breaks = np.where(np.diff(active_idx) > (max_gap + 1))[0]
+    starts = np.empty(breaks.size + 1, dtype=np.int64)
+    ends = np.empty(breaks.size + 1, dtype=np.int64)
+    starts[0] = active_idx[0]
+    if breaks.size > 0:
+        ends[:-1] = active_idx[breaks]
+        starts[1:] = active_idx[breaks + 1]
+    ends[-1] = active_idx[-1]
 
-    span_len = prev - start + 1
-    if span_len >= min_len and span_len > best_len:
-        best_span = (start, prev)
-
-    return best_span
+    lens = ends - starts + 1
+    best_i = int(np.argmax(lens))
+    if int(lens[best_i]) < min_len:
+        return None
+    return (int(starts[best_i]), int(ends[best_i]))
 
 
 def _strongest_column_cluster(
@@ -109,18 +110,17 @@ def _strongest_column_cluster(
             best_score = total
             best_span = (s, e, center)
 
-    start = int(active_cols[0])
-    prev = start
-    for idx in active_cols[1:]:
-        idx_int = int(idx)
-        if idx_int - prev <= max_gap + 1:
-            prev = idx_int
-        else:
-            _consider(start, prev)
-            start = idx_int
-            prev = idx_int
+    breaks = np.where(np.diff(active_cols) > (max_gap + 1))[0]
+    starts = np.empty(breaks.size + 1, dtype=np.int64)
+    ends = np.empty(breaks.size + 1, dtype=np.int64)
+    starts[0] = active_cols[0]
+    if breaks.size > 0:
+        ends[:-1] = active_cols[breaks]
+        starts[1:] = active_cols[breaks + 1]
+    ends[-1] = active_cols[-1]
 
-    _consider(start, prev)
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        _consider(s, e)
     return best_span
 
 
@@ -147,40 +147,43 @@ def _locate_horizontal_bar_band(
 
     candidate_rows = (
         (row_bar_frac >= 0.025)
-        & (row_bar_frac <= 0.72)
+        & (row_bar_frac <= 0.75)
         & (row_combined >= 0.25)
+        & (row_track_frac >= 0.16)
     )
     if not np.any(candidate_rows):
-        candidate_rows = (row_track_frac >= 0.35) & (row_bar_frac <= 0.72)
+        candidate_rows = (row_track_frac >= 0.35) & (row_bar_frac >= 0.02) & (row_bar_frac <= 0.75)
         if not np.any(candidate_rows):
             return None
 
     idx = np.where(candidate_rows)[0]
     best_score = -1.0
     best_band: Optional[Tuple[int, int]] = None
-    max_band_h = max(36, int(round(height * 0.55)))
+    min_band_h = 6 if height > 60 else 3
+    max_band_h = min(72, max(36, int(round(height * 0.52))))
 
-    start = int(idx[0])
-    prev = start
-    for r in idx[1:]:
-        r_int = int(r)
-        if r_int - prev <= 2:
-            prev = r_int
-        else:
-            band_h = prev - start + 1
-            if 3 <= band_h <= max_band_h:
-                score = float(np.sum(row_bar_frac[start : prev + 1] * 2.0 + row_combined[start : prev + 1]))
-                if score > best_score:
-                    best_score = score
-                    best_band = (start, prev)
-            start = r_int
-            prev = r_int
+    breaks = np.where(np.diff(idx) > 2)[0]
+    starts = np.empty(breaks.size + 1, dtype=np.int64)
+    ends = np.empty(breaks.size + 1, dtype=np.int64)
+    starts[0] = idx[0]
+    if breaks.size > 0:
+        ends[:-1] = idx[breaks]
+        starts[1:] = idx[breaks + 1]
+    ends[-1] = idx[-1]
 
-    band_h = prev - start + 1
-    if 3 <= band_h <= max_band_h:
-        score = float(np.sum(row_bar_frac[start : prev + 1] * 2.0 + row_combined[start : prev + 1]))
-        if score > best_score:
-            best_band = (start, prev)
+    for start, prev in zip(starts.tolist(), ends.tolist()):
+        band_h = prev - start + 1
+        if min_band_h <= band_h <= max_band_h:
+            score = float(
+                np.sum(
+                    row_bar_frac[start : prev + 1] * 2.0
+                    + row_track_frac[start : prev + 1] * 1.2
+                    + row_combined[start : prev + 1]
+                )
+            )
+            if score > best_score:
+                best_score = score
+                best_band = (start, prev)
 
     return best_band
 
@@ -190,6 +193,7 @@ def _detect_fish_contrast_fallback(
     rail_cols: np.ndarray,
     bar_left: Optional[float] = None,
     bar_right: Optional[float] = None,
+    prev_fish_x: Optional[float] = None,
 ) -> Optional[float]:
     """
     Lighting-invariant fallback for detecting the narrow vertical fish indicator
@@ -197,7 +201,7 @@ def _detect_fish_contrast_fallback(
     Masks out the catch bar's left/right transition edges so bar borders aren't
     mistaken for the fish needle.
     """
-    band_h, width, _ = band_bgr.shape
+    _, width, _ = band_bgr.shape
     if width < 16 or not np.any(rail_cols):
         return None
 
@@ -212,29 +216,40 @@ def _detect_fish_contrast_fallback(
 
     pad = 6
     padded_lum = np.pad(col_lum, (pad, pad), mode="edge")
-    neighbor_lum = 0.5 * (padded_lum[:width] + padded_lum[2 * pad :])
+    # Two-sided minimum neighbor luminance: a dark fish needle is darker than BOTH left and right
+    # neighbors, eliminating the one-sided white-bar halo at bar_left-5 / bar_right+5!
+    neighbor_lum = np.minimum(padded_lum[:width], padded_lum[2 * pad :])
     contrast = neighbor_lum - col_lum
 
-    # Also measure vertical edge sharpness so flat dark track patches get zero score
     gx = np.mean(np.abs(np.diff(lum, axis=1)), axis=0)
     gx_full = np.pad(gx, (0, 1), mode="edge")
 
+    # Mask bar transition borders before combining gx_full so white-bar walls never trigger gx_full
+    for edge_x in (bar_left, bar_right):
+        if edge_x is not None:
+            ex = int(round(edge_x))
+            gx_full[max(0, ex - 3) : min(width, ex + 4)] = 0.0
+
     needle_score = np.where(
-        rail_cols & (col_dark_frac >= 0.42) & ((contrast >= 20.0) | (gx_full >= 18.0)),
+        rail_cols & (col_dark_frac >= 0.42) & ((contrast >= 16.0) | (gx_full >= 18.0)),
         np.maximum(contrast, gx_full) * col_dark_frac,
         0.0,
     )
 
-    # Mask the 2 thin outer borders of the white catch bar to prevent edge lock
     for edge_x in (bar_left, bar_right):
         if edge_x is not None:
             ex = int(round(edge_x))
             needle_score[max(0, ex - 2) : min(width, ex + 3)] = 0.0
 
+    if prev_fish_x is not None:
+        xs_arr = np.arange(width, dtype=np.float32)
+        dist = np.abs(xs_arr - float(prev_fish_x))
+        needle_score = needle_score * np.where(dist <= 95.0, 1.25, 1.0)
+
     max_fish_w = max(14, int(round(width * 0.045)))
     cluster = _strongest_column_cluster(
         needle_score,
-        min_col_hits=12.0,
+        min_col_hits=10.0,
         max_gap=2,
         max_span_width=max_fish_w,
     )
@@ -245,91 +260,302 @@ def _count_interior_wall_clusters(
     wall_cols_1d: np.ndarray,
     min_sep: int = 16,
 ) -> int:
-    """Count distinct vertical wall clusters inside a candidate rectangle (hotbars have >= 4)."""
+    """Count distinct vertical wall clusters inside a candidate rectangle (hotbars have >= 3)."""
     idx = np.where(wall_cols_1d)[0]
     if idx.size == 0:
         return 0
-    clusters = 1
-    last = int(idx[0])
-    for x in idx[1:]:
-        xi = int(x)
-        if xi - last >= min_sep:
-            clusters += 1
-            last = xi
-        else:
-            last = xi
-    return clusters
+    return 1 + int(np.count_nonzero(np.diff(idx) >= min_sep))
 
 
-def _detect_custom_skin_bar(
+def _sliding_max_1d(arr: np.ndarray, radius: int) -> np.ndarray:
+    """Vectorized 1D sliding maximum over [i - radius .. i + radius] in O(W) without np.pad overhead."""
+    n = arr.shape[0]
+    if n == 0 or radius <= 0:
+        return arr
+    out = arr.copy()
+    for d in range(1, min(radius, n - 1) + 1):
+        np.maximum(out[d:], arr[:-d], out=out[d:])
+        np.maximum(out[:-d], arr[d:], out=out[:-d])
+    return out
+
+
+def _is_hotbar_row_band(both_e: np.ndarray, dh: int, w: int) -> bool:
+    """
+    Detect repeated square-ish bordered boxes in the same row band (Roblox 3–10 slot hotbars).
+    A single narrow catch bar (e.g. Tryhard 3%) has at most 1 box-sized segment, whereas a hotbar
+    has >= 3 distinct bordered segments of width ~ [0.55*dh .. 1.70*dh] separated by gaps.
+    """
+    idx = np.where(both_e)[0]
+    if idx.size < max(36, dh * 2):
+        return False
+
+    breaks = np.where(np.diff(idx) > 3)[0]
+    starts = np.empty(breaks.size + 1, dtype=np.int64)
+    ends = np.empty(breaks.size + 1, dtype=np.int64)
+    starts[0] = idx[0]
+    if breaks.size > 0:
+        ends[:-1] = idx[breaks]
+        starts[1:] = idx[breaks + 1]
+    ends[-1] = idx[-1]
+
+    lens = ends - starts + 1
+    lo_box = max(16, int(round(dh * 0.55)))
+    hi_box = min(int(round(w * 0.14)), max(lo_box + 8, int(round(dh * 1.70))))
+    box_count = int(np.count_nonzero((lens >= lo_box) & (lens <= hi_box)))
+    return box_count >= 3
+
+
+def _find_wall_peaks(
+    wall_frac: np.ndarray,
+    wall_str: np.ndarray,
+    min_frac: float = 0.38,
+    min_str: float = 11.0,
+    merge_gap: int = 6,
+    max_peaks: int = 12,
+) -> list[Tuple[int, float, float]]:
+    """
+    Cluster columns with strong vertical edges inside a candidate band, returning
+    [(peak_x, best_frac, best_str), ...] sorted ascending by peak_x.
+    """
+    active = np.where((wall_frac >= min_frac) & (wall_str >= min_str))[0]
+    if active.size == 0:
+        return []
+
+    breaks = np.where(np.diff(active) > merge_gap)[0]
+    starts = np.empty(breaks.size + 1, dtype=np.int64)
+    ends = np.empty(breaks.size + 1, dtype=np.int64)
+    starts[0] = 0
+    if breaks.size > 0:
+        ends[:-1] = breaks + 1
+        starts[1:] = breaks + 1
+    ends[-1] = active.size
+
+    peaks: list[Tuple[int, float, float]] = []
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        cols = active[s:e]
+        scores = wall_str[cols] * (0.5 + wall_frac[cols])
+        bi = int(np.argmax(scores))
+        px = int(cols[bi])
+        peaks.append((px, float(np.max(wall_frac[cols])), float(wall_str[px])))
+
+    if len(peaks) > max_peaks:
+        peaks.sort(key=lambda item: item[1] * item[2], reverse=True)
+        peaks = sorted(peaks[:max_peaks], key=lambda item: item[0])
+    return peaks
+
+
+def _max3(arr: np.ndarray) -> np.ndarray:
+    """Fast SIMD max across last axis of a 3-channel array (15-18x faster than np.max(axis=-1))."""
+    return np.maximum(np.maximum(arr[..., 0], arr[..., 1]), arr[..., 2])
+
+
+def _min3(arr: np.ndarray) -> np.ndarray:
+    """Fast SIMD min across last axis of a 3-channel array (15-18x faster than np.min(axis=-1))."""
+    return np.minimum(np.minimum(arr[..., 0], arr[..., 1]), arr[..., 2])
+
+
+def _max3_absdiff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Fast SIMD max per-channel absolute difference across last axis of 3-channel int16/float32 arrays."""
+    d = np.abs(a - b)
+    return np.maximum(np.maximum(d[..., 0], d[..., 1]), d[..., 2])
+
+
+def _detect_chromatic_bar_candidates(
+    col_bgr: np.ndarray,
+    col_gray: np.ndarray,
+    w: int,
+    min_bw: int,
+    max_bw: int,
+    prev_track_bounds: Optional[Tuple[float, float]] = None,
+) -> Tuple[list[Tuple[int, int, float]], np.ndarray]:
+    """
+    Fast O(W) detector for colored / neon / glowing / gradient / rainbow / pastel / gold / dimmed
+    catch bars using pre-averaged 1D column BGR & luminance profiles.
+    Returns ([(lx, rx, fill_frac), ...], distinct_col_mask).
+    """
+    if w < 40:
+        return [], np.zeros(w, dtype=bool)
+
+    cmax = _max3(col_bgr)
+    cmin = _min3(col_bgr)
+    col_sat = cmax - cmin
+
+    if prev_track_bounds is not None:
+        m_l = max(0, int(round(prev_track_bounds[0])))
+        m_r = min(w, int(round(prev_track_bounds[1])) + 1)
+    else:
+        m_l = int(round(w * 0.10))
+        m_r = max(m_l + 8, int(round(w * 0.90)))
+
+    inner_gray = col_gray[m_l:m_r]
+    inner_bgr = col_bgr[m_l:m_r]
+    if inner_gray.size < 12:
+        return [], np.zeros(w, dtype=bool)
+
+    q25 = float(np.partition(inner_gray, inner_gray.size // 4)[inner_gray.size // 4])
+    bg_sel = inner_gray <= (q25 + 12.0)
+    bg_bgr = np.mean(inner_bgr[bg_sel], axis=0) if np.any(bg_sel) else np.mean(inner_bgr, axis=0)
+    bg_sat = float(max(bg_bgr[0], bg_bgr[1], bg_bgr[2]) - min(bg_bgr[0], bg_bgr[1], bg_bgr[2]))
+    bg_gray = float((bg_bgr[0] + 2.0 * bg_bgr[1] + bg_bgr[2]) * 0.25)
+
+    col_dist = _max3_absdiff(col_bgr, bg_bgr)
+    sat_mask = (col_sat >= max(46.0, bg_sat + 24.0)) & (col_dist >= 28.0) & (cmax >= 70.0)
+    dist_mask = (col_dist >= 42.0) & (np.abs(col_gray - bg_gray) >= 24.0)
+
+    valid_span = np.zeros(w, dtype=bool)
+    valid_span[max(0, m_l - 8) : min(w, m_r + 8)] = True
+    distinct_mask = (sat_mask | dist_mask) & valid_span
+
+    fish_bridge = max(10, int(round(w * 0.032)))
+    out: list[Tuple[int, int, float]] = []
+    seen: set[Tuple[int, int]] = set()
+    for mask in (sat_mask & valid_span, distinct_mask):
+        run = _largest_1d_run(mask, min_len=min_bw, max_gap=fish_bridge)
+        if run is None:
+            continue
+        x0, x1 = run
+        bw = x1 - x0 + 1
+        if bw > max_bw:
+            continue
+        fill = float(np.mean(mask[x0 : x1 + 1]))
+        if fill < 0.62:
+            continue
+        key = (x0, x1)
+        if key not in seen:
+            seen.add(key)
+            out.append((x0, x1, fill))
+    return out, distinct_mask
+
+
+def _detect_universal_bar(
     frame_bgr: np.ndarray,
     locked_band: Optional[Tuple[int, int]] = None,
     prev_fish_x: Optional[float] = None,
+    prev_bar_center: Optional[float] = None,
+    prev_bar_width: Optional[float] = None,
+    prev_track_bounds: Optional[Tuple[float, float]] = None,
 ) -> Optional[BarDetection]:
     """
-    Fast, skin-agnostic structural detector for custom-skinned Fisch rods whose catch bar
-    is dark, black, colored, or textured (e.g., Black Fairy Rod, custom guitar/sword
-    skins, dark/neon/gold event bars) rather than standard bright white.
+    Universal, skin-agnostic structural + chromatic detector supporting EVERY Fisch rod style:
+      - Dark/black/charcoal framed custom skins (Black Fairy, Darkheart, Wingripper, Duskwire, etc.)
+      - Colored/neon/glowing/gradient/rainbow/gold bars (Noiseform, Polaris, Astraeus, Tryhard,
+        Sanguine, Fabulous, Pinion's Aria, Rainbow Cluster, Blade of Glorp, Gold Mastery, etc.)
+      - Dimmed classic bars (e.g. Dreambreaker darkened screen phase)
 
-    Runs in ~2–4 ms when row-band locked.
+    Uses wall-pair-first geometry with interior region-split & continuation rejection, single-wall
+    occluded-wall reconstruction, SIMD RGB max-channel gradients, lazy locked slicing (~2–4 ms/frame),
+    vertical shake jitter tolerance (±6px), progress-bar disambiguation, and above+below fish
+    protrusion tracking.
     """
     full_h, w, _ = frame_bgr.shape
     if full_h < 16 or w < 80:
         return None
 
-    # When locked_band is known, slice strictly to the local bar + above-pointer strip (4x faster)
     y_off = 0
     local_locked: Optional[Tuple[int, int]] = None
     if locked_band is not None:
         lr0, lr1 = locked_band
         if 0 <= lr0 < lr1 < full_h and (lr1 - lr0) >= 8:
-            above_pad = max(20, int(round((lr1 - lr0) * 0.75)))
+            locked_dh = lr1 - lr0
+            above_pad = max(28, int(round(locked_dh * 0.85)))
+            below_pad = max(26, int(round(locked_dh * 0.72)))
             y_off = max(0, lr0 - above_pad)
-            y_end = min(full_h, lr1 + 6)
-            frame_bgr = frame_bgr[y_off:y_end]
+            y_end = min(full_h, lr1 + below_pad)
+            frame_sub = frame_bgr[y_off:y_end]
             local_locked = (lr0 - y_off, lr1 - y_off)
+        else:
+            frame_sub = frame_bgr
+    else:
+        frame_sub = frame_bgr
 
-    h = frame_bgr.shape[0]
+    h = frame_sub.shape[0]
     if h < 14:
         return None
 
-    # Fast integer luminance (4x faster than float32)
-    gray = (
-        frame_bgr[:, :, 0].astype(np.int16)
-        + (frame_bgr[:, :, 1].astype(np.int16) << 1)
-        + frame_bgr[:, :, 2].astype(np.int16)
-    ) >> 2
+    b16 = frame_sub.astype(np.int16)
 
-    gy = np.abs(np.diff(gray, axis=0))  # (h-1, w)
-    gx_full = np.abs(np.diff(gray, axis=1))  # (h, w-1)
+    # SIMD max per-channel RGB gradients detect colored/neon/rainbow borders even at equal luminance
+    gy_rgb = _max3_absdiff(b16[1:], b16[:-1])
+    gx_rgb = _max3_absdiff(b16[:, 1:], b16[:, :-1])
 
-    gx_strong = (gx_full >= 15).astype(np.int32)
-    gx_csum = np.zeros((h + 1, w - 1), dtype=np.int32)
-    np.cumsum(gx_strong, axis=0, out=gx_csum[1:])
-    gx_val_csum = np.zeros((h + 1, w - 1), dtype=np.int32)
-    np.cumsum(gx_full.astype(np.int32), axis=0, out=gx_val_csum[1:])
+    gx_csum: Optional[np.ndarray] = None
+    gx_val_csum: Optional[np.ndarray] = None
+    gy_val_csum: Optional[np.ndarray] = None
+    b16_csum: Optional[np.ndarray] = None
 
-    pair_candidates: list[Tuple[int, int]] = []
+    def _ensure_csums() -> None:
+        nonlocal gx_csum, gx_val_csum, gy_val_csum, b16_csum
+        if gx_csum is not None:
+            return
+        gx_strong = (gx_rgb >= 14).astype(np.int32)
+        gx_csum = np.zeros((h + 1, w - 1), dtype=np.int32)
+        np.cumsum(gx_strong, axis=0, out=gx_csum[1:])
+        gx_val_csum = np.zeros((h + 1, w - 1), dtype=np.int32)
+        np.cumsum(gx_rgb.astype(np.int32), axis=0, out=gx_val_csum[1:])
+        gy_val_csum = np.zeros((h, w), dtype=np.int32)
+        np.cumsum(gy_rgb.astype(np.int32), axis=0, out=gy_val_csum[1:])
+        b16_csum = np.zeros((h + 1, w, 3), dtype=np.int32)
+        np.cumsum(b16.astype(np.int32), axis=0, out=b16_csum[1:])
+
+    min_bw = max(14, int(round(w * 0.025)))
+    max_bw = int(round(w * 0.78))
+
+    prog_row_flags: Optional[np.ndarray] = None
+    if local_locked is None and h > 90:
+        row_ef_18 = np.mean(gy_rgb >= 18, axis=1)
+        prog_row_flags = row_ef_18 >= 0.20
+
+    primary_pairs: list[Tuple[int, int]] = []
+    jitter_pairs: list[Tuple[int, int]] = []
     if local_locked is not None:
-        pair_candidates.append(local_locked)
+        lr0, lr1 = local_locked
+        primary_pairs.append((lr0, lr1))
+        for dy in (-1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6):
+            nr0 = lr0 + dy
+            nr1 = lr1 + dy
+            if 2 <= nr0 and nr1 <= h - 3:
+                jitter_pairs.append((nr0, nr1))
+        for ddh in (-1, 1):
+            nr1 = lr1 + ddh
+            if 2 <= lr0 and nr1 <= h - 3 and (nr1 - lr0) >= 8:
+                jitter_pairs.append((lr0, nr1))
     else:
-        row_edge_frac = np.mean(gy >= 18, axis=1)
-        raw_order = np.argsort(row_edge_frac)[::-1]
+        edge_hi = (gy_rgb >= 14).astype(np.int32)
+        run_k = max(14, int(round(w * 0.024)))
+        row_edge_frac = np.mean(edge_hi, axis=1)
+        if w > run_k + 2:
+            ec = np.zeros((h - 1, w + 1), dtype=np.int32)
+            np.cumsum(edge_hi, axis=1, out=ec[:, 1:])
+            row_max_local = np.max(ec[:, run_k:] - ec[:, :-run_k], axis=1).astype(np.float32) / float(run_k)
+        else:
+            row_max_local = row_edge_frac.astype(np.float32)
+
+        row_rank_score = np.where(
+            (row_max_local >= 0.62) & (row_edge_frac >= 0.022),
+            row_max_local + 1.45 * np.minimum(row_edge_frac, 0.52),
+            0.0,
+        )
+        raw_order = np.argsort(row_rank_score)[::-1]
         cand_rows: list[int] = []
         for r in raw_order:
             ri = int(r)
-            if row_edge_frac[ri] < 0.12:
+            if row_rank_score[ri] <= 0.0:
                 break
             if all(abs(ri - prev) >= 2 for prev in cand_rows):
                 cand_rows.append(ri)
-                if len(cand_rows) >= 18:
+                if len(cand_rows) >= 22:
                     break
         if len(cand_rows) < 2:
             return None
         cand_rows.sort()
 
-        min_bh = max(10, int(round(h * 0.06))) if h > 80 else max(8, int(round(h * 0.28)))
-        max_bh = min(68, max(min_bh + 6, int(round(h * 0.85))))
+        if h >= 120:
+            min_bh = max(16, int(round(h * 0.075)))
+        elif h > 80:
+            min_bh = max(12, int(round(h * 0.06)))
+        else:
+            min_bh = max(8, int(round(h * 0.24)))
+        max_bh = min(72, max(min_bh + 6, int(round(h * 0.85))))
         for i, r0 in enumerate(cand_rows):
             for r1 in cand_rows[i + 1 :]:
                 dh = r1 - r0
@@ -337,112 +563,523 @@ def _detect_custom_skin_bar(
                     continue
                 if dh > max_bh:
                     break
-                pair_candidates.append((r0, r1))
+                primary_pairs.append((r0, r1))
 
-    if not pair_candidates:
+    if not primary_pairs:
         return None
+    if local_locked is None:
+        _ensure_csums()
 
-    # Precompute 3-row max horizontal edge masks for only referenced rows
-    unique_rows = {r for pair in pair_candidates for r in pair}
-    row_masks = {
-        r: (np.max(gy[max(0, r - 1) : min(h - 1, r + 2), :], axis=0) >= 15)
-        for r in unique_rows
-    }
+    row_mask_cache: dict[int, np.ndarray] = {}
 
-    min_bw = max(24, int(round(w * 0.06)))
-    max_bw = int(round(w * 0.74))
-    fish_gap = max(16, int(round(w * 0.045)))
+    def _get_row_mask(r: int) -> np.ndarray:
+        cached = row_mask_cache.get(r)
+        if cached is not None:
+            return cached
+        sl = gy_rgb[max(0, r - 1) : min(h - 1, r + 2), :]
+        if sl.shape[0] == 3:
+            m = np.maximum(np.maximum(sl[0], sl[1]), sl[2]) >= 12
+        elif sl.shape[0] == 2:
+            m = np.maximum(sl[0], sl[1]) >= 12
+        else:
+            m = sl[0] >= 12
+        row_mask_cache[r] = m
+        return m
 
-    best_score = 0.0
-    best_geom: Optional[Tuple[int, int, int, int, float]] = None
+    def _has_progress_bar_below(r1: int) -> bool:
+        if prog_row_flags is None or (r1 + 52) >= h:
+            return False
+        sub = prog_row_flags[r1 + 14 : min(h - 1, r1 + 72)]
+        hits = np.where(sub)[0]
+        if hits.size < 2:
+            return False
+        span = int(hits[-1] - hits[0])
+        return 6 <= span <= 36
 
-    for r0, r1 in pair_candidates:
-        dh = r1 - r0
-        inset = min(6, max(3, dh // 5))
-        in_top = gray[min(h - 1, r0 + inset)]
-        out_top = gray[max(0, r0 - 3)]
-        in_bot = gray[max(0, r1 - inset)]
-        out_bot = gray[min(h - 1, r1 + 3)]
-        framed_top = row_masks[r0] & (
-            ((np.abs(gray[r0] - in_top) >= 8) & (np.abs(gray[r0] - out_top) >= 8))
-            | (np.abs(gray[min(h - 1, r0 + 1)] - in_top) >= 8)
-        )
-        framed_bot = row_masks[r1] & (
-            ((np.abs(gray[r1] - in_bot) >= 8) & (np.abs(gray[r1] - out_bot) >= 8))
-            | (np.abs(gray[min(h - 1, r1 + 1)] - in_bot) >= 16)
-            | (np.abs(gray[max(0, r1 - 1)] - in_bot) >= 8)
-        )
-        raw_both = row_masks[r0] & row_masks[r1]
+    # Best candidate tuple + cached band stats for zero-duplicate fish tracking
+    best_cand: Optional[Tuple[float, int, int, int, int, float, float, float, float, float, bool, bool]] = None
+    best_band_stats: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
+    max_wall_peaks = 12 if local_locked is not None else 10
 
-        y_lo = r0 + 2
-        y_hi = max(y_lo + 1, r1 - 1)
-        band_rows = y_hi - y_lo
-        if band_rows < 6:
-            continue
-
-        for both_mask, bonus in ((framed_top & framed_bot, 1.6), (raw_both, 1.0)):
-            run = _largest_1d_run(both_mask, min_len=min_bw, max_gap=fish_gap)
-            if run is None:
+    def _eval_pairs(pairs: list[Tuple[int, int]]) -> None:
+        nonlocal best_cand, best_band_stats
+        use_csums = gx_csum is not None
+        for r0, r1 in pairs:
+            dh = r1 - r0
+            y_lo = r0 + 2
+            y_hi = max(y_lo + 1, r1 - 1)
+            band_rows = y_hi - y_lo
+            if band_rows < 6:
                 continue
 
-            x0, x1 = run
-            run_w = x1 - x0 + 1
-            if run_w > max_bw or run_w < dh * 1.4:
+            top_e = _get_row_mask(r0)
+            bot_e = _get_row_mask(r1)
+            both_e = top_e & bot_e
+            if int(np.count_nonzero(both_e)) < min_bw // 2:
                 continue
 
-            l_start = max(0, x0 - 4)
-            l_end = min(w - 1, x0 + 5)
-            r_start = max(0, x1 - 4)
-            r_end = min(w - 1, x1 + 5)
-            if l_end <= l_start or r_end <= r_start:
+            if _is_hotbar_row_band(both_e, dh, w):
                 continue
 
-            l_hits = gx_csum[y_hi, l_start:l_end] - gx_csum[y_lo, l_start:l_end]
-            r_hits = gx_csum[y_hi, r_start:r_end] - gx_csum[y_lo, r_start:r_end]
-            l_wall = float(np.max(l_hits)) / float(band_rows)
-            r_wall = float(np.max(r_hits)) / float(band_rows)
-            if l_wall < 0.62 or r_wall < 0.62:
+            inset = min(6, max(3, dh // 5))
+            in_top_b = b16[min(h - 1, r0 + inset)]
+            out_top_b = b16[max(0, r0 - 3)]
+            in_bot_b = b16[max(0, r1 - inset)]
+            out_bot_b = b16[min(h - 1, r1 + 3)]
+
+            # SIMD ridge checks (15x faster than np.max(axis=1)!)
+            r0p = min(h - 1, r0 + 1)
+            r1m = max(0, r1 - 1)
+            top_ridge = (
+                (_max3_absdiff(b16[r0], in_top_b) >= 8) & (_max3_absdiff(b16[r0], out_top_b) >= 8)
+            ) | (
+                (_max3_absdiff(b16[r0p], in_top_b) >= 8) & (_max3_absdiff(b16[r0p], out_top_b) >= 8)
+            )
+            bot_ridge = (
+                (_max3_absdiff(b16[r1], in_bot_b) >= 8) & (_max3_absdiff(b16[r1], out_bot_b) >= 8)
+            ) | (
+                (_max3_absdiff(b16[r1m], in_bot_b) >= 8) & (_max3_absdiff(b16[r1m], out_bot_b) >= 8)
+            )
+            ridge_e = (top_e & top_ridge) & (bot_e & bot_ridge)
+
+            both_csum = np.empty(w + 1, dtype=np.int32)
+            both_csum[0] = 0
+            np.cumsum(both_e, out=both_csum[1:])
+            top_csum = np.empty(w + 1, dtype=np.int32)
+            top_csum[0] = 0
+            np.cumsum(top_e, out=top_csum[1:])
+            bot_csum = np.empty(w + 1, dtype=np.int32)
+            bot_csum[0] = 0
+            np.cumsum(bot_e, out=bot_csum[1:])
+            ridge_csum = np.empty(w + 1, dtype=np.int32)
+            ridge_csum[0] = 0
+            np.cumsum(ridge_e, out=ridge_csum[1:])
+
+            inv_br = 1.0 / float(band_rows)
+            in_gy_lo = min(h - 2, r0 + max(3, dh // 6))
+            in_gy_hi = max(in_gy_lo + 1, r1 - max(3, dh // 6))
+            ab_h = min(24, max(12, int(round(dh * 0.62))))
+            ab_r0 = max(0, r0 - ab_h)
+            ab_r1 = max(ab_r0, r0 - 2)
+            bl_h = min(22, max(12, int(round(dh * 0.55))))
+            bl_r0 = min(h - 1, r1 + 2)
+            bl_r1 = min(h, r1 + bl_h)
+
+            if use_csums:
+                wall_frac = (gx_csum[y_hi] - gx_csum[y_lo]).astype(np.float32) * inv_br
+                wall_str = (gx_val_csum[y_hi] - gx_val_csum[y_lo]).astype(np.float32) * inv_br
+                band_col_bgr = (b16_csum[y_hi] - b16_csum[y_lo]).astype(np.float32) * inv_br
+                col_int_gy = (gy_val_csum[in_gy_hi] - gy_val_csum[in_gy_lo]).astype(np.float32) / float(
+                    max(1, in_gy_hi - in_gy_lo)
+                )
+                ab_str = (
+                    (gx_val_csum[ab_r1] - gx_val_csum[ab_r0]).astype(np.float32) / float(ab_r1 - ab_r0)
+                    if ab_r1 - ab_r0 >= 4
+                    else np.zeros(w - 1, dtype=np.float32)
+                )
+                bl_str = (
+                    (gx_val_csum[bl_r1] - gx_val_csum[bl_r0]).astype(np.float32) / float(bl_r1 - bl_r0)
+                    if bl_r1 - bl_r0 >= 4
+                    else np.zeros(w - 1, dtype=np.float32)
+                )
+            else:
+                gx_slice = gx_rgb[y_lo:y_hi]
+                wall_frac = np.sum(gx_slice >= 14, axis=0, dtype=np.int32).astype(np.float32) * inv_br
+                wall_str = np.sum(gx_slice, axis=0, dtype=np.int32).astype(np.float32) * inv_br
+                band_col_bgr = np.sum(b16[y_lo:y_hi], axis=0, dtype=np.int32).astype(np.float32) * inv_br
+                col_int_gy = np.sum(gy_rgb[in_gy_lo:in_gy_hi], axis=0, dtype=np.int32).astype(np.float32) / float(
+                    max(1, in_gy_hi - in_gy_lo)
+                )
+                ab_str = (
+                    np.sum(gx_rgb[ab_r0:ab_r1], axis=0, dtype=np.int32).astype(np.float32) / float(ab_r1 - ab_r0)
+                    if ab_r1 - ab_r0 >= 4
+                    else np.zeros(w - 1, dtype=np.float32)
+                )
+                bl_str = (
+                    np.sum(gx_rgb[bl_r0:bl_r1], axis=0, dtype=np.int32).astype(np.float32) / float(bl_r1 - bl_r0)
+                    if bl_r1 - bl_r0 >= 4
+                    else np.zeros(w - 1, dtype=np.float32)
+                )
+
+            band_col_gray = (
+                band_col_bgr[:, 0] + 2.0 * band_col_bgr[:, 1] + band_col_bgr[:, 2]
+            ) * 0.25
+            bgr_xcsum = np.zeros((w + 1, 3), dtype=np.float32)
+            np.cumsum(band_col_bgr, axis=0, out=bgr_xcsum[1:])
+            int_gy_xcsum = np.zeros(w + 1, dtype=np.float32)
+            np.cumsum(col_int_gy, out=int_gy_xcsum[1:])
+
+            wall_frac_m3 = _sliding_max_1d(wall_frac, 3)
+            protr_max_4 = _sliding_max_1d(np.maximum(ab_str, bl_str), 4)
+            protr_max_8 = _sliding_max_1d(protr_max_4, 4)
+
+            walls = _find_wall_peaks(
+                wall_frac, wall_str, min_frac=0.38, min_str=11.0, merge_gap=6, max_peaks=max_wall_peaks
+            )
+            chrom_runs, distinct_mask = _detect_chromatic_bar_candidates(
+                band_col_bgr, band_col_gray, w, min_bw, max_bw, prev_track_bounds
+            )
+            dist_csum = np.empty(w + 1, dtype=np.int32)
+            dist_csum[0] = 0
+            np.cumsum(distinct_mask, out=dist_csum[1:])
+
+            cand_pairs: list[Tuple[int, int, str, float]] = []
+            seen_pairs: set[Tuple[int, int]] = set()
+
+            def _add_pair(lx_: int, rx_: int, tag: str, cfill: float = 0.0) -> None:
+                if lx_ < 0 or rx_ >= w - 1 or rx_ <= lx_:
+                    return
+                bw_ = rx_ - lx_ + 1
+                if bw_ < min_bw or bw_ > max_bw:
+                    return
+                key = (lx_, rx_)
+                if key not in seen_pairs:
+                    seen_pairs.add(key)
+                    cand_pairs.append((lx_, rx_, tag, cfill))
+
+            for i in range(len(walls)):
+                wi = walls[i][0]
+                for j in range(i + 1, len(walls)):
+                    wj = walls[j][0]
+                    bw_ = wj - wi + 1
+                    if bw_ < min_bw:
+                        continue
+                    if bw_ > max_bw:
+                        break
+                    _add_pair(wi, wj, "dual", 0.0)
+
+            if prev_bar_width is not None and min_bw <= prev_bar_width <= max_bw:
+                pw = int(round(prev_bar_width))
+                for wx, wf, _ in walls:
+                    if wf >= 0.45:
+                        _add_pair(wx, wx + pw - 1, "single", 0.0)
+                        _add_pair(wx - pw + 1, wx, "single", 0.0)
+                if prev_bar_center is not None:
+                    pl = int(round(prev_bar_center - pw * 0.5))
+                    pr = pl + pw - 1
+                    _add_pair(pl, pr, "prev", 0.0)
+
+            wall_xs = [item[0] for item in walls]
+            for cx0, cx1, cfill in chrom_runs:
+                sl, sr = cx0, cx1
+                for wx in wall_xs:
+                    if abs(wx - cx0) <= 6:
+                        sl = wx
+                        break
+                for wx in wall_xs:
+                    if abs(wx - cx1) <= 6:
+                        sr = wx
+                        break
+                _add_pair(sl, sr, "chrom", cfill)
+
+            if not cand_pairs:
                 continue
 
-            l_vals = gx_val_csum[y_hi, l_start:l_end] - gx_val_csum[y_lo, l_start:l_end]
-            r_vals = gx_val_csum[y_hi, r_start:r_end] - gx_val_csum[y_lo, r_start:r_end]
-            lx = l_start + int(np.argmax(l_vals))
-            rx = r_start + int(np.argmax(r_vals))
-            if rx - lx + 1 < max(min_bw, int(dh * 1.4)):
-                continue
+            has_prog = _has_progress_bar_below(r1)
+            strong_wall_xs = [wx for wx, wf, _ in walls if wf >= 0.48]
+            hi_wall_xs = [wx for wx, wf, _ in walls if wf >= 0.58]
 
-            inner_both = both_mask[lx : rx + 1]
-            fill = float(np.mean(inner_both))
-            if fill < 0.65:
-                continue
+            if h > 80:
+                if dh <= 15:
+                    height_factor = 0.30
+                elif dh <= 18:
+                    height_factor = 0.56
+                else:
+                    height_factor = 1.0
+            else:
+                height_factor = 1.0
+            prog_bonus = 1.55 if has_prog else 1.0
+            width_cap = max(96, int(w * 0.16))
 
-            if rx - lx > 20:
-                int_hits = gx_csum[y_hi, lx + 7 : rx - 6] - gx_csum[y_lo, lx + 7 : rx - 6]
-                int_walls = int_hits >= int(band_rows * 0.62)
-                if _count_interior_wall_clusters(int_walls, min_sep=18) >= 3:
+            for lx, rx, tag, cfill in cand_pairs:
+                bw = rx - lx + 1
+                if bw < max(14, int(round(dh * 0.72))):
                     continue
 
-            score = bonus * (l_wall + r_wall) * fill * float(np.sqrt(rx - lx + 1))
-            if score > best_score:
-                best_score = score
-                best_geom = (r0, r1, lx, rx, fill)
+                l_w = float(wall_frac_m3[lx])
+                r_w = float(wall_frac_m3[rx])
+                min_w = l_w if l_w < r_w else r_w
+                max_w = r_w if l_w < r_w else l_w
 
-    if best_geom is None:
+                inv_bw = 1.0 / float(bw)
+                both_fill = float(both_csum[rx + 1] - both_csum[lx]) * inv_bw
+                ridge_fill = float(ridge_csum[rx + 1] - ridge_csum[lx]) * inv_bw
+                top_fill = float(top_csum[rx + 1] - top_csum[lx]) * inv_bw
+                bot_fill = float(bot_csum[rx + 1] - bot_csum[lx]) * inv_bw
+                dist_fill = float(dist_csum[rx + 1] - dist_csum[lx]) * inv_bw
+                eff_cfill = cfill if cfill > dist_fill else dist_fill
+
+                if bw > 22 and hi_wall_xs:
+                    int_cnt = 0
+                    last_ix = -999
+                    lo_ix = lx + 7
+                    hi_ix = rx - 6
+                    for wx in hi_wall_xs:
+                        if wx < lo_ix:
+                            continue
+                        if wx > hi_ix:
+                            break
+                        if int_cnt == 0 or (wx - last_ix) >= 16:
+                            int_cnt += 1
+                            last_ix = wx
+                            if int_cnt >= 3:
+                                break
+                    if int_cnt >= 3:
+                        continue
+
+                min_both_req = 0.44 if bw < 72 else 0.52
+                if tag == "dual":
+                    if min_w < 0.42:
+                        continue
+                    if both_fill < min_both_req and not (
+                        top_fill >= 0.65 and bot_fill >= 0.65 and both_fill >= 0.40
+                    ):
+                        continue
+                elif tag == "single":
+                    if max_w < 0.55 or both_fill < 0.52:
+                        continue
+                    weak_x = lx if l_w < r_w else rx
+                    if min_w < 0.25 and float(protr_max_8[weak_x]) < 12.0 and ridge_fill < 0.55:
+                        continue
+                elif tag == "prev":
+                    if max_w < 0.35 or (both_fill < 0.50 and ridge_fill < 0.45):
+                        continue
+                else:  # "chrom"
+                    if eff_cfill < 0.62:
+                        continue
+                    if both_fill < 0.36 and not (top_fill >= 0.58 and bot_fill >= 0.58):
+                        continue
+                    if min_w < 0.24 and eff_cfill < 0.78:
+                        continue
+
+                split_penalty = 1.0
+                if bw > 44:
+                    matches_prev_w = (
+                        prev_bar_width is not None
+                        and prev_bar_width > 10.0
+                        and abs(bw - prev_bar_width) / prev_bar_width <= 0.16
+                    )
+                    if not matches_prev_w:
+                        for wx in strong_wall_xs:
+                            if wx <= lx + 16 or wx >= rx - 16:
+                                continue
+                            la = max(lx + 2, wx - 28)
+                            lb_ = wx - 11
+                            ra = wx + 12
+                            rb = min(rx - 1, wx + 29)
+                            if (lb_ - la) < 5 or (rb - ra) < 5:
+                                continue
+                            l_rgb = (bgr_xcsum[lb_] - bgr_xcsum[la]) / float(lb_ - la)
+                            r_rgb = (bgr_xcsum[rb] - bgr_xcsum[ra]) / float(rb - ra)
+                            rgb_step = max(
+                                abs(float(l_rgb[0] - r_rgb[0])),
+                                abs(float(l_rgb[1] - r_rgb[1])),
+                                abs(float(l_rgb[2] - r_rgb[2])),
+                            )
+                            l_rdg = float(ridge_csum[lb_] - ridge_csum[la]) / float(lb_ - la)
+                            r_rdg = float(ridge_csum[rb] - ridge_csum[ra]) / float(rb - ra)
+                            l_dst = float(dist_csum[lb_] - dist_csum[la]) / float(lb_ - la)
+                            r_dst = float(dist_csum[rb] - dist_csum[ra]) / float(rb - ra)
+                            if (
+                                rgb_step >= 48.0
+                                or abs(l_rdg - r_rdg) >= 0.42
+                                or abs(l_dst - r_dst) >= 0.50
+                            ):
+                                split_penalty *= 0.16
+                                break
+
+                bar_c = 0.5 * (lx + rx)
+                in_a = lx + 2
+                in_b = rx - 1 if rx - 1 > in_a else in_a + 1
+                in_bgr = (bgr_xcsum[in_b] - bgr_xcsum[in_a]) / float(in_b - in_a)
+                ib0, ib1, ib2 = float(in_bgr[0]), float(in_bgr[1]), float(in_bgr[2])
+                in_sat = max(ib0, ib1, ib2) - min(ib0, ib1, ib2)
+
+                cont_penalty = 1.0
+                if tag == "dual":
+                    if lx >= 26:
+                        ca, cb = lx - 24, lx - 10
+                        c_dst = float(dist_csum[cb] - dist_csum[ca]) / float(cb - ca)
+                        c_rdg = float(ridge_csum[cb] - ridge_csum[ca]) / float(cb - ca)
+                        if (eff_cfill >= 0.65 and c_dst >= 0.72) or (ridge_fill >= 0.65 and c_rdg >= 0.72):
+                            cont_penalty *= 0.30
+                    if rx <= w - 27:
+                        ca, cb = rx + 11, rx + 25
+                        c_dst = float(dist_csum[cb] - dist_csum[ca]) / float(cb - ca)
+                        c_rdg = float(ridge_csum[cb] - ridge_csum[ca]) / float(cb - ca)
+                        if (eff_cfill >= 0.65 and c_dst >= 0.72) or (ridge_fill >= 0.65 and c_rdg >= 0.72):
+                            cont_penalty *= 0.30
+
+                out_s0 = 0.0
+                out_s1 = 0.0
+                out_s2 = 0.0
+                out_cnt = 0
+                out_gy_sum = 0.0
+                if lx >= 16:
+                    oa, ob = max(0, lx - 72), max(1, lx - 8)
+                    if ob > oa:
+                        d_bgr = bgr_xcsum[ob] - bgr_xcsum[oa]
+                        out_s0 += float(d_bgr[0])
+                        out_s1 += float(d_bgr[1])
+                        out_s2 += float(d_bgr[2])
+                        out_gy_sum += float(int_gy_xcsum[ob] - int_gy_xcsum[oa])
+                        out_cnt += ob - oa
+                if rx <= w - 17:
+                    oa, ob = min(w - 1, rx + 9), min(w, rx + 73)
+                    if ob > oa:
+                        d_bgr = bgr_xcsum[ob] - bgr_xcsum[oa]
+                        out_s0 += float(d_bgr[0])
+                        out_s1 += float(d_bgr[1])
+                        out_s2 += float(d_bgr[2])
+                        out_gy_sum += float(int_gy_xcsum[ob] - int_gy_xcsum[oa])
+                        out_cnt += ob - oa
+                if out_cnt > 0:
+                    inv_oc = 1.0 / float(out_cnt)
+                    rgb_contrast = max(
+                        abs(ib0 - out_s0 * inv_oc),
+                        abs(ib1 - out_s1 * inv_oc),
+                        abs(ib2 - out_s2 * inv_oc),
+                    )
+                    int_gy_out = out_gy_sum * inv_oc
+                else:
+                    rgb_contrast = 0.0
+                    int_gy_out = 0.0
+
+                int_gy_in = float(int_gy_xcsum[in_b] - int_gy_xcsum[in_a]) / float(in_b - in_a)
+                smooth_bonus = 1.28 if (int_gy_out >= int_gy_in + 4.5 and int_gy_in <= 10.0) else 1.0
+
+                if ridge_fill < 0.25 and rgb_contrast < 18.0 and smooth_bonus <= 1.0 and eff_cfill < 0.62:
+                    continue
+
+                l_protr = float(protr_max_4[lx])
+                r_protr = float(protr_max_4[rx])
+                # A real catch bar terminates at r0/r1 (at most ONE wall can have a fish crossing it).
+                # If BOTH walls continue strongly outside [r0..r1], this is a tall avatar/pillar sliced by a belt!
+                if local_locked is None and l_protr >= 26.0 and r_protr >= 26.0:
+                    continue
+                bounded_bonus = 1.0
+                if l_protr < 16.0 and r_protr < 16.0:
+                    bounded_bonus = 1.15
+                elif l_protr > 28.0 and r_protr > 28.0 and tag == "dual":
+                    bounded_bonus = 0.78
+
+                border_quality = max(both_fill, 0.5 * (top_fill + bot_fill) * 0.92)
+                cohesion_bonus = 1.0 + 0.95 * ridge_fill + 0.95 * eff_cfill
+                chrom_bonus = 1.0 + min(0.50, (rgb_contrast / 120.0) + (0.20 if in_sat >= 45.0 else 0.0))
+                if tag == "chrom":
+                    wall_term = max(0.90, l_w + r_w) * (0.90 + 0.35 * eff_cfill)
+                elif tag == "single":
+                    wall_term = (max_w + max(min_w, 0.55)) * 0.90
+                elif tag == "prev":
+                    wall_term = (l_w + r_w + 0.40) * 0.72
+                else:
+                    wall_term = l_w + r_w
+
+                width_factor = (min(bw, width_cap)) ** 0.5
+
+                temp_bonus = 1.0
+                if prev_track_bounds is not None:
+                    ptl, ptr = prev_track_bounds
+                    if lx < ptl - 22.0 or rx > ptr + 22.0:
+                        temp_bonus *= 0.45
+                if prev_bar_width is not None and prev_bar_width > 10.0:
+                    w_err = abs(bw - prev_bar_width) / prev_bar_width
+                    if w_err <= 0.14:
+                        temp_bonus *= 1.35
+                    elif w_err <= 0.28:
+                        temp_bonus *= 1.08
+                    elif w_err > 0.55:
+                        temp_bonus *= 0.70
+                if prev_bar_center is not None:
+                    c_err = abs(bar_c - prev_bar_center)
+                    if c_err <= max(115.0, w * 0.18):
+                        temp_bonus *= 1.22
+                    elif c_err > max(260.0, w * 0.42):
+                        temp_bonus *= 0.80
+
+                score = (
+                    wall_term
+                    * border_quality
+                    * cohesion_bonus
+                    * chrom_bonus
+                    * smooth_bonus
+                    * bounded_bonus
+                    * prog_bonus
+                    * height_factor
+                    * temp_bonus
+                    * split_penalty
+                    * cont_penalty
+                    * width_factor
+                )
+
+                is_colored = (tag == "chrom") or (in_sat >= 48.0 and eff_cfill >= 0.65)
+                if best_cand is None or score > best_cand[0]:
+                    best_cand = (
+                        score,
+                        r0,
+                        r1,
+                        lx,
+                        rx,
+                        both_fill,
+                        ridge_fill,
+                        min_w,
+                        rgb_contrast,
+                        eff_cfill,
+                        is_colored,
+                        has_prog,
+                    )
+                    best_band_stats = (wall_str, ab_str, bl_str, band_col_bgr)
+
+    _eval_pairs(primary_pairs)
+    if local_locked is not None and jitter_pairs:
+        need_jitter = (
+            best_cand is None
+            or best_cand[5] < 0.70
+            or best_cand[7] < 0.50
+        )
+        if need_jitter:
+            _ensure_csums()
+            _eval_pairs(jitter_pairs)
+
+    if best_cand is None or best_band_stats is None:
         return None
 
-    r0, r1, bar_l, bar_r, border_fill = best_geom
+    (
+        _,
+        r0,
+        r1,
+        bar_l,
+        bar_r,
+        border_fill,
+        ridge_fill,
+        min_wall,
+        rgb_contrast,
+        color_fill,
+        is_colored,
+        has_prog,
+    ) = best_cand
+    gx_col, above_gx, below_gx, band_col_rgb = best_band_stats
+
     bar_w = float(bar_r - bar_l + 1)
     bar_c = 0.5 * (bar_l + bar_r)
 
-    # Scan outward along the dark horizontal rail from bar_l/bar_r to find true playable track ends
-    inner_margin = int(round(w * 0.12))
-    band_mid = gray[min(h - 1, r0 + 4) : max(r0 + 5, r1 - 3), :]
-    col_dark_rail = np.mean(band_mid <= 105, axis=0) >= 0.45 if band_mid.size else np.ones(w, dtype=bool)
+    # --- Playable Track Bounds Estimation (SIMD _max3 -> 0.1ms!) ---
+    inner_margin = int(round(w * 0.11))
+    max_rx = min(w - 1, w - 1 - inner_margin)
+    band_mid_bgr = frame_sub[min(h - 1, r0 + 4) : max(r0 + 5, r1 - 3), :]
+    if band_mid_bgr.size:
+        col_dark_rail = np.mean(_max3(band_mid_bgr) <= 96, axis=0) >= 0.45
+    else:
+        col_dark_rail = np.ones(w, dtype=bool)
+    top_e_best = _get_row_mask(r0)
+    bot_e_best = _get_row_mask(r1)
+    col_rail = col_dark_rail | (top_e_best & bot_e_best)
 
     tl_idx = bar_l
     gap_l = 0
-    for x in range(bar_l - 1, max(inner_margin - 1, -1), -1):
-        if col_dark_rail[x]:
+    scan_min_x = min(bar_l, inner_margin)
+    for x in range(bar_l - 1, max(scan_min_x - 1, -1), -1):
+        if col_rail[x]:
             tl_idx = x
             gap_l = 0
         else:
@@ -452,9 +1089,9 @@ def _detect_custom_skin_bar(
 
     tr_idx = bar_r
     gap_r = 0
-    max_rx = min(w - 1, w - 1 - inner_margin)
-    for x in range(bar_r + 1, max_rx + 1):
-        if col_dark_rail[x]:
+    scan_max_x = max(bar_r, max_rx)
+    for x in range(bar_r + 1, min(w, scan_max_x + 1)):
+        if col_rail[x]:
             tr_idx = x
             gap_r = 0
         else:
@@ -464,65 +1101,152 @@ def _detect_custom_skin_bar(
 
     track_l = float(min(bar_l, tl_idx))
     track_r = float(max(bar_r, tr_idx))
-    # Guard: if dark background extended less than bar_w * 1.15, use safe inner track bounds
     if (track_r - track_l + 1.0) < max(bar_w * 1.15, w * 0.45):
         track_l = float(min(bar_l, inner_margin))
         track_r = float(max(bar_r, max_rx))
+
+    if prev_track_bounds is not None:
+        ptl, ptr = prev_track_bounds
+        if abs(track_l - ptl) <= 45.0:
+            track_l = min(float(bar_l), 0.20 * track_l + 0.80 * ptl)
+        else:
+            track_l = min(float(bar_l), ptl)
+        if abs(track_r - ptr) <= 45.0:
+            track_r = max(float(bar_r), 0.20 * track_r + 0.80 * ptr)
+        else:
+            track_r = max(float(bar_r), ptr)
+
     track_w = max(bar_w, track_r - track_l + 1.0)
     bar_ratio = max(0.0, min(1.0, bar_w / max(1.0, track_w)))
 
-    y_lo = r0 + 2
-    y_hi = max(y_lo + 1, r1 - 1)
-    gx_col = (gx_val_csum[y_hi] - gx_val_csum[y_lo]).astype(np.float32) / float(max(1, y_hi - y_lo))
+    # Unlocked rail-presence guard: reject isolated floating boxes/avatars on uniform dark night ocean
+    # that have NO horizontal track rail borders, NO guitar-string texture, and NO track-vs-ocean contrast!
+    if local_locked is None and not has_prog and h > 80:
+        tl_i = max(0, int(round(track_l)) + 2)
+        tr_i = min(w, int(round(track_r)) - 2)
+        out_mask = np.zeros(w, dtype=bool)
+        if bar_l - 8 > tl_i:
+            out_mask[tl_i : bar_l - 8] = True
+        if tr_i > bar_r + 9:
+            out_mask[bar_r + 9 : tr_i] = True
+        if int(np.count_nonzero(out_mask)) >= 24:
+            rail_edge_frac = float(np.mean((top_e_best | bot_e_best)[out_mask]))
+            out_gy_mean = float(np.mean(gy_rgb[min(h - 2, r0 + 4) : max(r0 + 5, r1 - 3), out_mask]))
+            if rail_edge_frac < 0.14 and out_gy_mean < 3.5:
+                # Check if outside-bar rail rows differ from background above/below
+                rail_rgb = np.mean(band_col_rgb[out_mask], axis=0)
+                bg_diff = 0.0
+                if r0 >= 10:
+                    bg_ab = np.mean(b16[max(0, r0 - 12) : r0 - 4, out_mask], axis=(0, 1))
+                    bg_diff = max(bg_diff, float(np.max(np.abs(rail_rgb - bg_ab))))
+                if r1 + 10 < h:
+                    bg_bl = np.mean(b16[r1 + 5 : min(h, r1 + 13), out_mask], axis=(0, 1))
+                    bg_diff = max(bg_diff, float(np.max(np.abs(rail_rgb - bg_bl))))
+                if bg_diff < 12.0:
+                    return None
 
-    above_h = max(14, int(round((r1 - r0) * 0.75)))
-    above_r0 = max(0, r0 - above_h)
-    above_r1 = max(above_r0, r0 - 2)
-    above_gx: Optional[np.ndarray] = None
-    if above_r1 - above_r0 >= 4:
-        above_gx = (gx_val_csum[above_r1] - gx_val_csum[above_r0]).astype(np.float32) / float(above_r1 - above_r0)
-        score_x = gx_col + np.where(gx_col >= 6.0, 0.50 * above_gx, 0.0)
-    else:
-        score_x = gx_col.copy()
+    # --- Universal Fish Indicator Tracking (two-sided track-clamped anomaly -> zero track-edge bleed!) ---
+    pad_a = 10
+    tl_clamp = max(0, int(round(track_l)) + 2)
+    tr_clamp = min(w - 1, int(round(track_r)) - 2)
+    clamped_rgb = band_col_rgb.copy()
+    if tr_clamp > tl_clamp + 8:
+        clamped_rgb[:tl_clamp] = band_col_rgb[tl_clamp]
+        clamped_rgb[tr_clamp + 1 :] = band_col_rgb[tr_clamp]
+    padded_rgb = np.pad(clamped_rgb, ((pad_a, pad_a), (0, 0)), mode="edge")
+    # Signed two-sided bump anomaly: a real fish is brighter than BOTH left & right OR darker than
+    # BOTH left & right in at least one channel — strictly 0.0 on linear gradients & step edges!
+    # Gating on nearby vertical edge (gx_near >= 5.5) also rejects smooth curved rainbow crests.
+    left_rgb = padded_rgb[:w]
+    right_rgb = padded_rgb[2 * pad_a :]
+    hi_bump = np.maximum(0.0, clamped_rgb - np.maximum(left_rgb, right_rgb))
+    lo_bump = np.maximum(0.0, np.minimum(left_rgb, right_rgb) - clamped_rgb)
+    local_anom = _max3(np.maximum(hi_bump, lo_bump))[: w - 1]
+    gx_near = _sliding_max_1d(gx_col, 6)
+    local_anom = np.where(gx_near >= 5.5, local_anom, 0.0)
+    for wx in (bar_l, bar_r, int(round(track_l)), int(round(track_r))):
+        local_anom[max(0, wx - (pad_a + 2)) : min(w - 1, wx + (pad_a + 3))] = 0.0
 
-    # Smart wall masking: mask empty catch-bar side walls, BUT if the fish dagger/pointer
-    # is protruding directly above a wall (above_gx >= 14), keep it unmasked so tracking
-    # never drops the fish when it crosses the left/right border of the bar!
+    protr_bonus = np.where(gx_col >= 5.5, 0.42 * below_gx + 0.30 * above_gx, 0.0)
+    score_x = gx_col + 0.72 * local_anom + protr_bonus
+
+    # Smart wall masking: suppress empty bar walls, BUT keep fish signal when crossing ONE wall!
+    wall_cross: list[Tuple[int, bool]] = []
     for wx in (bar_l, bar_r):
-        has_protrusion = (
-            above_gx is not None
-            and float(np.max(above_gx[max(0, wx - 6) : min(w - 1, wx + 7)])) >= 14.0
-        )
-        if not has_protrusion:
-            score_x[max(0, wx - 4) : min(w - 1, wx + 5)] = 0.0
+        ab_peak = float(np.max(above_gx[max(0, wx - 6) : min(w - 1, wx + 7)]))
+        bl_peak = float(np.max(below_gx[max(0, wx - 6) : min(w - 1, wx + 7)]))
+        max_protr = max(ab_peak, bl_peak)
+        near_prev = prev_fish_x is not None and abs(float(prev_fish_x) - float(wx)) <= 24.0
+        wall_cross.append((wx, (max_protr >= 18.0) or (near_prev and max_protr >= 11.0)))
 
-    # Mask outside playable track bounds so decorative guitar tips/headstocks never hijack fish_x
-    mask_l = max(0, int(round(track_l)) - 4)
-    mask_r = min(w - 1, int(round(track_r)) + 4)
-    score_x[:mask_l] = 0.0
-    score_x[mask_r:] = 0.0
+    # If BOTH walls protrude simultaneously, it is not a single fish crossing one wall — keep masked
+    # unless prev_fish_x specifically pins one side.
+    if wall_cross[0][1] and wall_cross[1][1]:
+        if prev_fish_x is not None:
+            d0 = abs(float(prev_fish_x) - float(bar_l))
+            d1 = abs(float(prev_fish_x) - float(bar_r))
+            wall_cross = [(bar_l, d0 <= 24.0 and d0 < d1), (bar_r, d1 <= 24.0 and d1 <= d0)]
+        else:
+            wall_cross = [(bar_l, False), (bar_r, False)]
 
-    kernel = np.ones(7, dtype=np.float32) / 7.0
+    for wx, is_crossing in wall_cross:
+        if not is_crossing:
+            score_x[max(0, wx - 5) : min(w - 1, wx + 6)] = 0.0
+        else:
+            s0 = max(0, wx - 5)
+            s1 = min(w - 1, wx + 6)
+            score_x[s0:s1] = 0.55 * below_gx[s0:s1] + 0.45 * above_gx[s0:s1] + 0.35 * gx_col[s0:s1]
+
+    # Mask outside playable track bounds & suppress outer track end walls so they never hijack fish_x
+    mask_l = max(0, int(round(track_l)) + 6)
+    mask_r = min(w - 1, int(round(track_r)) - 6)
+    if mask_r > mask_l + 16:
+        score_x[:mask_l] = 0.0
+        score_x[mask_r:] = 0.0
+
+    # Sharper 5-tap box filter preserves thin 5-10px fish needles while smoothing dagger noise
+    kernel = np.ones(5, dtype=np.float32) / 5.0
     smoothed = np.convolve(score_x, kernel, mode="same")
 
-    # Gentle temporal continuity preference when previous fish_x is known
     if prev_fish_x is not None and smoothed.size > 0:
         xs_arr = np.arange(smoothed.size, dtype=np.float32)
         dist = np.abs(xs_arr - float(prev_fish_x))
-        prox_weight = np.where(dist <= 95.0, 1.25, 1.0)
-        weighted = smoothed * prox_weight
-        best_idx = int(np.argmax(weighted))
+        prox_weight = np.where(dist <= 95.0, 1.32, np.where(dist <= 165.0, 1.12, 1.0))
+        best_idx = int(np.argmax(smoothed * prox_weight))
         peak_val = float(smoothed[best_idx])
     else:
         best_idx = int(np.argmax(smoothed)) if smoothed.size else 0
         peak_val = float(smoothed[best_idx]) if smoothed.size else 0.0
 
-    fish_x: Optional[float] = float(best_idx) if peak_val >= 13.5 else None
+    if peak_val >= 9.5:
+        fish_x: Optional[float] = float(best_idx)
+    elif peak_val >= 6.5 and best_idx < local_anom.size and float(local_anom[best_idx]) >= 6.0:
+        # Subtle low-contrast fish needle on a clean flat track (e.g. dark fish on dark colored-bar track)
+        track_seg = smoothed[mask_l:mask_r] if mask_r > mask_l + 8 else smoothed
+        k75 = (track_seg.size * 3) // 4
+        bg_p75 = float(np.partition(track_seg, k75)[k75]) if track_seg.size > 0 else 99.0
+        fish_x = float(best_idx) if bg_p75 <= 1.5 else None
+    else:
+        fish_x = None
 
-    band_dark_frac = float(np.mean(gray[r0 : r1 + 1, mask_l : max(mask_l + 1, mask_r)] <= 110))
-    if fish_x is None and (band_dark_frac < 0.35 or border_fill < 0.75):
-        return None
+    band_slice = frame_sub[r0 : r1 + 1, mask_l : max(mask_l + 1, mask_r)]
+    band_dark_frac = float(np.mean(_max3(band_slice) <= 115)) if band_slice.size else 0.0
+    if fish_x is None:
+        if locked_band is not None:
+            if border_fill < 0.62 and color_fill < 0.68:
+                return None
+        else:
+            if full_h >= 100 and (r1 - r0) < 16:
+                return None
+            has_bar_evidence = (
+                (border_fill >= 0.75 and min_wall >= 0.60 and (band_dark_frac >= 0.35 or rgb_contrast >= 36.0))
+                or (has_prog and border_fill >= 0.68 and min_wall >= 0.55)
+                or (is_colored and color_fill >= 0.76 and border_fill >= 0.58)
+            )
+            if not has_bar_evidence:
+                return None
 
+    style = "colored" if is_colored else "custom"
     return BarDetection(
         active=True,
         fish_x=fish_x,
@@ -530,59 +1254,67 @@ def _detect_custom_skin_bar(
         bar_right=float(bar_r),
         bar_center=bar_c,
         bar_width=bar_w,
-        track_coverage=max(border_fill, band_dark_frac),
+        track_coverage=max(border_fill, band_dark_frac, color_fill),
         track_left=track_l,
         track_right=track_r,
         track_width=track_w,
         bar_ratio=bar_ratio,
         band_rows=(r0 + y_off, r1 + y_off),
+        bar_style=style,
     )
 
 
-def detect_minigame_bar(
+def _detect_custom_skin_bar(
+    frame_bgr: np.ndarray,
+    locked_band: Optional[Tuple[int, int]] = None,
+    prev_fish_x: Optional[float] = None,
+    prev_bar_center: Optional[float] = None,
+    prev_bar_width: Optional[float] = None,
+    prev_track_bounds: Optional[Tuple[float, float]] = None,
+) -> Optional[BarDetection]:
+    """Backward-compatible entry point forwarding to `_detect_universal_bar`."""
+    return _detect_universal_bar(
+        frame_bgr,
+        locked_band=locked_band,
+        prev_fish_x=prev_fish_x,
+        prev_bar_center=prev_bar_center,
+        prev_bar_width=prev_bar_width,
+        prev_track_bounds=prev_track_bounds,
+    )
+
+
+def _detect_classic_bright_bar(
     frame_bgr: np.ndarray,
     colors: VisionColors,
     locked_band: Optional[Tuple[int, int]] = None,
     prev_fish_x: Optional[float] = None,
-) -> BarDetection:
+    prev_track_bounds: Optional[Tuple[float, float]] = None,
+) -> Tuple[Optional[BarDetection], float, float, Optional[float], Optional[float], float]:
     """
-    Universal Fisch minigame bar detector supporting:
-      1. Classic bright/white catch bars (all standard rods + lighting shifts)
-      2. Custom dark/colored/textured rod skins (Black Fairy Rod, guitar/sword skins, etc.)
+    Stage 1 detector for classic bright/white catch bars (standard rods + lighting shifts).
+    Includes anti-hijack validation so white avatars, snow, particles, or glints over dark
+    custom skins (like Black Fairy Rod) never steal detection from Stage 2.
 
-    Optionally accepts `locked_band=(r0, r1)` from the previous active frame for ultra-fast
-    120 FPS tracking with zero vertical drift.
+    Returns (detection_or_none, confidence, track_coverage, track_left, track_right, track_width).
     """
-    if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 1 or frame_bgr.shape[1] < 4:
-        return BarDetection(
-            active=False,
-            fish_x=None,
-            bar_left=None,
-            bar_right=None,
-            bar_center=None,
-            bar_width=0.0,
-            track_coverage=0.0,
-        )
-
     height, width, _ = frame_bgr.shape
-
-    # --- Stage 1: Classic / Bright Catch Bar Path ---
-    # When locked_band is already known, scan only those rows first (3x faster at 120 FPS!)
     detected_band: Optional[Tuple[int, int]] = None
+    full_height_calibrated = False
+
     if locked_band is not None and 0 <= locked_band[0] < locked_band[1] < height:
         r0, r1 = locked_band
         band_bgr = frame_bgr[r0 : r1 + 1]
         detected_band = (r0, r1)
-        cmin = np.min(band_bgr, axis=2)
-        cmax = np.max(band_bgr, axis=2)
+        cmin = _min3(band_bgr)
+        cmax = _max3(band_bgr)
         sat = cmax.astype(np.int16) - cmin.astype(np.int16)
         bar_mask = color_mask_bgr(band_bgr, colors.catch_bar) | ((cmin >= 205) & (sat <= 42))
         track_mask = color_mask_bgr(band_bgr, colors.bar_track) | (
             (cmax <= 105) & (cmin >= 12) & (sat <= 45)
         )
     else:
-        cmin = np.min(frame_bgr, axis=2)
-        cmax = np.max(frame_bgr, axis=2)
+        cmin = _min3(frame_bgr)
+        cmax = _max3(frame_bgr)
         sat = cmax.astype(np.int16) - cmin.astype(np.int16)
 
         bar_mask_full = color_mask_bgr(frame_bgr, colors.catch_bar) | ((cmin >= 205) & (sat <= 42))
@@ -601,14 +1333,20 @@ def detect_minigame_bar(
                 bar_mask = bar_mask_full[r0 : r1 + 1]
                 track_mask = track_mask_full[r0 : r1 + 1]
                 detected_band = (r0, r1)
+            elif height > 60:
+                # Only allow full-ROI fallback when the bright bar fills >=72% of frame height
+                # (tight calibrated strip); reject floating white avatars/clouds on dark ocean!
+                if float(np.mean(np.any(bar_mask_full, axis=1))) < 0.72:
+                    return None, 0.0, 0.0, None, None, 0.0
+                full_height_calibrated = True
 
     band_h = band_bgr.shape[0]
-    min_vertical_hits = max(1, int(round(band_h * 0.20)))
+    min_vertical_hits = max(1, int(round(band_h * 0.25)))
 
     # 1. Catch bar detection (wide contiguous white horizontal block, bridging fish overlap gap)
     bar_col_counts = np.sum(bar_mask, axis=0)
     bar_cols = bar_col_counts >= min_vertical_hits
-    min_bar_width = max(4, int(round(width * 0.03)))
+    min_bar_width = max(4, int(round(width * 0.028)))
     fish_gap_bridge = max(8, int(round(width * 0.032)))
     bar_run = _largest_1d_run(bar_cols, min_len=min_bar_width, max_gap=fish_gap_bridge)
 
@@ -616,13 +1354,24 @@ def detect_minigame_bar(
     bar_right: Optional[float] = None
     bar_center: Optional[float] = None
     bar_width = 0.0
+    solid_fill = 0.0
     if bar_run is not None:
         cand_w = float(bar_run[1] - bar_run[0] + 1)
         if cand_w <= width * 0.78:
-            bar_left = float(bar_run[0])
-            bar_right = float(bar_run[1])
-            bar_center = (bar_left + bar_right) * 0.5
-            bar_width = cand_w
+            # Verify solid interior white density (rejects scattered particles/sparkles!)
+            sub_bm = bar_mask[:, bar_run[0] : bar_run[1] + 1]
+            if band_h >= 6:
+                sub_inner = sub_bm[1 : band_h - 1, :]
+                solid_fill = float(np.mean(sub_inner))
+            else:
+                solid_fill = float(np.mean(sub_bm))
+            # Allow a narrow fish line cutting through the bar (up to ~14px)
+            fish_forgive = min(0.35, 14.0 / max(1.0, cand_w))
+            if (solid_fill + fish_forgive * 0.5) >= 0.48:
+                bar_left = float(bar_run[0])
+                bar_right = float(bar_run[1])
+                bar_center = (bar_left + bar_right) * 0.5
+                bar_width = cand_w
 
     # 2. Track presence & exact rail span check
     track_cols = np.sum(track_mask, axis=0) >= max(1, int(round(band_h * 0.15)))
@@ -640,34 +1389,93 @@ def detect_minigame_bar(
         track_right = float(rail_run[1])
         track_width = float(rail_run[1] - rail_run[0] + 1)
 
+    if prev_track_bounds is not None and track_left is not None and track_right is not None:
+        ptl, ptr = prev_track_bounds
+        if abs(track_left - ptl) <= 35.0:
+            track_left = 0.25 * track_left + 0.75 * ptl
+        if abs(track_right - ptr) <= 35.0:
+            track_right = 0.25 * track_right + 0.75 * ptr
+        track_width = max(bar_width, track_right - track_left + 1.0)
+
+    # Anti-hijack validation on tall zero-calibration ROIs (height > 60)
+    if bar_center is not None and height > 60:
+        bx0 = int(round(bar_left))
+        bx1 = int(round(bar_right))
+        # Must sit embedded inside a continuous dark rail (rejects white avatar shirts floating above track!)
+        if (
+            track_left is None
+            or track_right is None
+            or track_width < max(bar_width * 1.12, width * 0.28)
+            or bar_left < track_left - 4.0
+            or bar_right > track_right + 4.0
+        ):
+            bar_center = None
+        elif detected_band is not None:
+            r0, r1 = detected_band
+            if (r1 - r0 + 1) < 6:
+                bar_center = None
+            else:
+                # Reject slices of huge vertical white avatars/clouds that continue solidly above/below band
+                outside_white = []
+                if r0 >= 6:
+                    patch_ab = frame_bgr[max(0, r0 - 6) : r0 - 1, bx0 : bx1 + 1]
+                    cmin_a = _min3(patch_ab)
+                    sat_a = _max3(patch_ab).astype(np.int16) - cmin_a.astype(np.int16)
+                    outside_white.append(float(np.mean((cmin_a >= 205) & (sat_a <= 42))))
+                if r1 + 6 < height:
+                    patch_bl = frame_bgr[r1 + 2 : min(height, r1 + 7), bx0 : bx1 + 1]
+                    cmin_b = _min3(patch_bl)
+                    sat_b = _max3(patch_bl).astype(np.int16) - cmin_b.astype(np.int16)
+                    outside_white.append(float(np.mean((cmin_b >= 205) & (sat_b <= 42))))
+                if outside_white and max(outside_white) >= 0.62:
+                    bar_center = None
+
     bar_ratio = 0.0
-    if bar_width > 0.0:
+    if bar_center is not None and bar_width > 0.0:
         denom = track_width if track_width >= bar_width else float(width)
         bar_ratio = max(0.0, min(1.0, bar_width / max(1.0, denom)))
 
-    # 3. Fish marker detection (only run classic color match when a bright catch bar is present,
-    #    so dark custom-skin rails like Black Fairy Rod cleanly fall through to Stage 2!)
+    # 3. Fish marker detection
     fish_x: Optional[float] = None
     if bar_center is not None:
         fish_mask = color_mask_bgr(band_bgr, colors.fish_marker)
-        # Filter out flat dark track regions where fish_marker and bar_track RGB overlap
+        if track_left is not None and track_right is not None:
+            rail_valid = np.zeros(width, dtype=bool)
+            rail_valid[max(0, int(track_left) - 2) : min(width, int(track_right) + 3)] = True
+            fish_mask = fish_mask & rail_valid[None, :]
         fish_col_counts = np.sum(fish_mask, axis=0)
         fish_min_hits = max(1, int(round(band_h * 0.25)))
         max_fish_w = max(18, int(round(width * 0.06)))
-        fish_cluster = _strongest_column_cluster(
-            fish_col_counts,
-            min_col_hits=fish_min_hits,
-            max_gap=2,
-            max_span_width=max_fish_w,
-        )
+        if prev_fish_x is not None:
+            xs_arr = np.arange(width, dtype=np.float32)
+            prox = np.where(np.abs(xs_arr - float(prev_fish_x)) <= 95.0, 1.25, 1.0)
+            fish_cluster = _strongest_column_cluster(
+                fish_col_counts.astype(np.float32) * prox,
+                min_col_hits=float(fish_min_hits),
+                max_gap=2,
+                max_span_width=max_fish_w,
+            )
+        else:
+            fish_cluster = _strongest_column_cluster(
+                fish_col_counts,
+                min_col_hits=fish_min_hits,
+                max_gap=2,
+                max_span_width=max_fish_w,
+            )
         if fish_cluster is not None:
             fish_x = fish_cluster[2]
         else:
-            fish_x = _detect_fish_contrast_fallback(band_bgr, rail_cols, bar_left, bar_right)
+            fish_x = _detect_fish_contrast_fallback(
+                band_bgr, rail_cols, bar_left, bar_right, prev_fish_x=prev_fish_x
+            )
 
-        active = (fish_x is not None) or (track_coverage >= 0.35)
+        if full_height_calibrated:
+            active = fish_x is not None
+        else:
+            active = (fish_x is not None) or (track_coverage >= 0.35 and solid_fill >= 0.65)
         if active:
-            return BarDetection(
+            conf = solid_fill * (1.25 if fish_x is not None else 0.80) * (1.15 if bar_width >= width * 0.075 else 0.82)
+            det = BarDetection(
                 active=True,
                 fish_x=fish_x,
                 bar_left=bar_left,
@@ -680,18 +1488,137 @@ def detect_minigame_bar(
                 track_width=track_width,
                 bar_ratio=bar_ratio,
                 band_rows=detected_band,
+                bar_style="classic",
             )
+            return det, conf, track_coverage, track_left, track_right, track_width
 
-    # --- Stage 2: Universal Custom-Skin Framed Bar + Vertical Fish Needle ---
-    custom_det = _detect_custom_skin_bar(frame_bgr, locked_band=locked_band, prev_fish_x=prev_fish_x)
-    if custom_det is not None:
-        return custom_det
+    return None, 0.0, track_coverage, track_left, track_right, track_width
 
-    # If locked_band failed (e.g., bar moved or window resized), retry full Stage 2 scan once
-    if locked_band is not None:
-        custom_det = _detect_custom_skin_bar(frame_bgr, locked_band=None, prev_fish_x=prev_fish_x)
-        if custom_det is not None:
-            return custom_det
+
+def detect_minigame_bar(
+    frame_bgr: np.ndarray,
+    colors: VisionColors,
+    locked_band: Optional[Tuple[int, int]] = None,
+    prev_fish_x: Optional[float] = None,
+    prev_bar_center: Optional[float] = None,
+    prev_bar_width: Optional[float] = None,
+    prev_track_bounds: Optional[Tuple[float, float]] = None,
+    locked_style: Optional[str] = None,
+) -> BarDetection:
+    """
+    Universal Fisch minigame bar detector supporting ALL rod styles:
+      1. Classic bright/white catch bars (all standard rods + lighting/shader shifts)
+      2. Custom dark/black/charcoal framed skins (Black Fairy, Darkheart, Wingripper, Duskwire, etc.)
+      3. Colored/neon/glowing/gradient/rainbow/gold skins (Noiseform, Polaris, Astraeus, Tryhard,
+         Sanguine, Fabulous, Pinion's Aria, Rainbow Cluster, Blade of Glorp, Gold Mastery, etc.)
+
+    Accepts optional temporal continuity hints from the previous active frame (`locked_band`,
+    `prev_fish_x`, `prev_bar_center`, `prev_bar_width`, `prev_track_bounds`, `locked_style`)
+    for fast (~2–4 ms) 120 FPS tracking with zero mid-reel dropouts.
+    """
+    if frame_bgr.ndim != 3 or frame_bgr.shape[0] < 1 or frame_bgr.shape[1] < 4:
+        return BarDetection(
+            active=False,
+            fish_x=None,
+            bar_left=None,
+            bar_right=None,
+            bar_center=None,
+            bar_width=0.0,
+            track_coverage=0.0,
+        )
+
+    # Fast-path dispatch when already locked onto a custom/colored rod mid-reel:
+    # Run universal structural/chromatic detector FIRST so white sparkles/QTE flashes NEVER hijack Stage 1!
+    if locked_style in ("custom", "colored"):
+        uni_det = _detect_universal_bar(
+            frame_bgr,
+            locked_band=locked_band,
+            prev_fish_x=prev_fish_x,
+            prev_bar_center=prev_bar_center,
+            prev_bar_width=prev_bar_width,
+            prev_track_bounds=prev_track_bounds,
+        )
+        if uni_det is not None:
+            return uni_det
+        if locked_band is not None:
+            uni_det = _detect_universal_bar(
+                frame_bgr,
+                locked_band=None,
+                prev_fish_x=prev_fish_x,
+                prev_bar_center=prev_bar_center,
+                prev_bar_width=prev_bar_width,
+                prev_track_bounds=prev_track_bounds,
+            )
+            if uni_det is not None:
+                return uni_det
+
+    # --- Stage 1: Classic Bright Catch Bar Path ---
+    classic_det, classic_conf, track_coverage, track_left, track_right, track_width = (
+        _detect_classic_bright_bar(
+            frame_bgr,
+            colors,
+            locked_band=locked_band,
+            prev_fish_x=prev_fish_x,
+            prev_track_bounds=prev_track_bounds,
+        )
+    )
+    if classic_det is not None:
+        # High-confidence classic white bar returns immediately (120 FPS fast path)
+        if locked_style == "classic" or classic_conf >= 0.88 or frame_bgr.shape[0] <= 60:
+            return classic_det
+        # Ambiguous small/weak bright patch on a tall ROI (e.g. glint or white particle on Black Fairy):
+        # Cross-check Stage 2; prefer Stage 2 if it finds a clearly larger/cleaner custom bar!
+        uni_check = _detect_universal_bar(
+            frame_bgr,
+            locked_band=locked_band,
+            prev_fish_x=prev_fish_x,
+            prev_bar_center=prev_bar_center,
+            prev_bar_width=prev_bar_width,
+            prev_track_bounds=prev_track_bounds,
+        )
+        if uni_check is not None and (
+            uni_check.bar_width >= classic_det.bar_width * 1.45
+            or (uni_check.fish_x is not None and classic_det.fish_x is None)
+        ):
+            return uni_check
+        return classic_det
+
+    # If locked Stage 1 missed (e.g. vertical shake or Dreambreaker dim phase), retry Stage 1 unlocked
+    if locked_band is not None and locked_style == "classic":
+        classic_retry, _, _, _, _, _ = _detect_classic_bright_bar(
+            frame_bgr,
+            colors,
+            locked_band=None,
+            prev_fish_x=prev_fish_x,
+            prev_track_bounds=prev_track_bounds,
+        )
+        if classic_retry is not None:
+            return classic_retry
+
+    # --- Stage 2: Universal Custom / Dark Framed / Colored / Neon / Gradient Bar ---
+    if locked_style not in ("custom", "colored"):
+        uni_det = _detect_universal_bar(
+            frame_bgr,
+            locked_band=locked_band,
+            prev_fish_x=prev_fish_x,
+            prev_bar_center=prev_bar_center,
+            prev_bar_width=prev_bar_width,
+            prev_track_bounds=prev_track_bounds,
+        )
+        if uni_det is not None:
+            return uni_det
+
+        if locked_band is not None:
+            uni_det = _detect_universal_bar(
+                frame_bgr,
+                locked_band=None,
+                prev_fish_x=prev_fish_x,
+                prev_bar_center=prev_bar_center,
+                prev_bar_width=prev_bar_width,
+                prev_track_bounds=prev_track_bounds,
+            )
+            if uni_det is not None:
+                return uni_det
 
     return BarDetection(
         active=False,

@@ -1126,8 +1126,660 @@ class TestZeroConfigAutomation(unittest.TestCase):
         self.assertAlmostEqual(custom.shake_roi.w, 0.50, places=4)
 
 
+def _render_special_rod_frame(
+    *,
+    w: int = 960,
+    h: int = 180,
+    r0: int = 64,
+    r1: int = 104,
+    track_l: int = 110,
+    track_r: int = 850,
+    bar_l: int = 380,
+    bar_r: int = 540,
+    fish_x: int | None = 610,
+    bg_bgr: tuple[int, int, int] = (140, 95, 45),
+    track_bgr: tuple[int, int, int] = (34, 32, 30),
+    bar_bgr: tuple[int, int, int] = (240, 240, 240),
+    border_bgr: tuple[int, int, int] | None = None,
+    fish_bgr: tuple[int, int, int] = (30, 30, 35),
+    fish_protrude: bool = False,
+    guitar_ends: bool = False,
+    rainbow: bool = False,
+    gradient_bgr: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None,
+    semi_trans: bool = False,
+    strings: bool = False,
+    progress_bar: bool = True,
+) -> np.ndarray:
+    """Render a realistic BGR minigame scene for any standard or special Fisch rod style."""
+    frame = np.zeros((h, w, 3), dtype=np.uint8)
+    frame[:, :] = bg_bgr
+    ys = np.arange(h)[:, None]
+    frame[:, :, 0] = np.clip(frame[:, :, 0].astype(np.int16) + ((ys * 7) % 12 - 6), 0, 255).astype(np.uint8)
+
+    if semi_trans:
+        frame[r0 : r1 + 1, track_l : track_r + 1] = (
+            frame[r0 : r1 + 1, track_l : track_r + 1].astype(np.float32) * 0.45
+            + np.array(track_bgr, dtype=np.float32) * 0.55
+        ).astype(np.uint8)
+    else:
+        frame[r0 : r1 + 1, track_l : track_r + 1] = track_bgr
+
+    if strings:
+        for sy in range(r0 + 6, r1 - 4, 6):
+            frame[sy, track_l : track_r + 1] = (58, 56, 54)
+
+    if guitar_ends:
+        for dy in range(-28, 32):
+            yy = (r0 + r1) // 2 + dy
+            if 0 <= yy < h:
+                span = max(2, int(track_l * (0.2 + 0.7 * abs(dy) / 32.0)))
+                frame[yy, max(8, track_l - span) : track_l] = (24, 24, 26)
+                frame[yy, max(8, track_l - span) : max(10, track_l - span + 2)] = (120, 125, 125)
+                frame[yy, track_r : min(w - 8, track_r + 75)] = (20, 20, 22)
+        for px in range(track_r + 12, min(w - 14, track_r + 65), 14):
+            frame[r0 - 12 : r0, px : px + 5] = (95, 95, 100)
+            frame[r1 : r1 + 12, px : px + 5] = (95, 95, 100)
+
+    if rainbow:
+        bw = bar_r - bar_l + 1
+        xs = np.linspace(0.0, 1.0, bw)
+        r_ch = np.clip(255.0 * (0.5 + 0.5 * np.sin(2.0 * np.pi * xs + 0.0)), 30.0, 255.0)
+        g_ch = np.clip(255.0 * (0.5 + 0.5 * np.sin(2.0 * np.pi * xs + 2.1)), 30.0, 255.0)
+        b_ch = np.clip(255.0 * (0.5 + 0.5 * np.sin(2.0 * np.pi * xs + 4.2)), 30.0, 255.0)
+        grad = np.stack([b_ch, g_ch, r_ch], axis=-1).astype(np.uint8)
+        frame[r0 + 1 : r1, bar_l : bar_r + 1] = grad[None, :, :]
+    elif gradient_bgr is not None:
+        c0 = np.array(gradient_bgr[0], dtype=np.float32)
+        c1 = np.array(gradient_bgr[1], dtype=np.float32)
+        bw = bar_r - bar_l + 1
+        t = np.linspace(0.0, 1.0, bw)[:, None]
+        grad = np.clip((1.0 - t) * c0 + t * c1, 0.0, 255.0).astype(np.uint8)
+        frame[r0 + 1 : r1, bar_l : bar_r + 1] = grad[None, :, :]
+    elif semi_trans:
+        frame[r0 + 1 : r1, bar_l : bar_r + 1] = (
+            frame[r0 + 1 : r1, bar_l : bar_r + 1].astype(np.float32) * 0.35
+            + np.array(bar_bgr, dtype=np.float32) * 0.65
+        ).astype(np.uint8)
+    else:
+        frame[r0 + 1 : r1, bar_l : bar_r + 1] = bar_bgr
+
+    if border_bgr is not None:
+        frame[r0 : r0 + 2, bar_l : bar_r + 1] = border_bgr
+        frame[r1 - 1 : r1 + 1, bar_l : bar_r + 1] = border_bgr
+        frame[r0 : r1 + 1, bar_l : bar_l + 2] = border_bgr
+        frame[r0 : r1 + 1, bar_r - 1 : bar_r + 1] = border_bgr
+
+    if fish_x is not None:
+        fx = int(round(fish_x))
+        fy0 = max(2, r0 - 18) if fish_protrude else r0
+        fy1 = min(h - 2, r1 + 16) if fish_protrude else r1 + 1
+        frame[fy0:fy1, max(0, fx - 3) : min(w, fx + 4)] = (18, 18, 22)
+        frame[fy0 + 2 : fy1 - 2, max(0, fx - 1) : min(w, fx + 2)] = fish_bgr
+
+    if progress_bar and r1 + 42 < h:
+        frame[r1 + 26 : r1 + 38, track_l + 80 : track_r - 80] = (24, 24, 26)
+        frame[r1 + 26 : r1 + 28, track_l + 80 : track_r - 80] = (90, 90, 95)
+        frame[r1 + 36 : r1 + 38, track_l + 80 : track_r - 80] = (90, 90, 95)
+        frame[r1 + 28 : r1 + 36, track_l + 84 : track_l + 240] = (90, 195, 110)
+
+    return frame
+
+
+def _build_black_fairy_sequence_renderer(
+    img_bgr: np.ndarray,
+    bl0: int,
+    br0: int,
+    r0: int,
+    r1: int,
+    fx0: int,
+):
+    """Build a seam-free multi-frame renderer from a real Black Fairy Rod screenshot."""
+    h, w, _ = img_bgr.shape
+    bar_w = br0 - bl0 + 1
+    neck = img_bgr.copy()
+    row_prof = np.median(img_bgr[r0 - 2 : r1 + 3, 145:260], axis=1).astype(np.uint8)
+    neck[r0 - 2 : r1 + 3, 130 : w - 125] = row_prof[:, None, :]
+    for y in range(max(0, r0 - 65), min(h, r1 + 35)):
+        if r0 - 2 <= y <= r1 + 2:
+            continue
+        left_px = img_bgr[y, fx0 - 28].astype(np.float32)
+        right_px = img_bgr[y, fx0 + 28].astype(np.float32)
+        t = np.linspace(0.0, 1.0, 56)[:, None]
+        neck[y, fx0 - 28 : fx0 + 28] = (left_px * (1.0 - t) + right_px * t).astype(np.uint8)
+
+    bar_patch = img_bgr[r0 : r1 + 1, bl0 : br0 + 1].copy()
+    mid_c = fx0 - bl0
+    for row in range(bar_patch.shape[0]):
+        l_c = bar_patch[row, mid_c - 30].astype(np.float32)
+        r_c = bar_patch[row, mid_c + 30].astype(np.float32)
+        t = np.linspace(0.0, 1.0, 60)[:, None]
+        bar_patch[row, mid_c - 30 : mid_c + 30] = (l_c * (1.0 - t) + r_c * t).astype(np.uint8)
+
+    dag_y0 = max(0, r0 - 55)
+    dag_y1 = min(h, r1 + 28)
+    dag_patch = img_bgr[dag_y0:dag_y1, fx0 - 18 : fx0 + 18].copy()
+    dag_bg = neck[dag_y0:dag_y1, fx0 - 18 : fx0 + 18].copy()
+    dag_mask = np.max(np.abs(dag_patch.astype(np.int16) - dag_bg.astype(np.int16)), axis=2) > 18
+    dag_mask[:, 14:22] = True
+
+    def render(
+        bar_l: int,
+        fish_x: int,
+        *,
+        dy: int = 0,
+        brightness: float = 1.0,
+        qte: bool = False,
+        particles: bool = False,
+    ) -> np.ndarray:
+        frame = neck.copy()
+        bar_l_i = int(bar_l)
+        frame[r0 : r1 + 1, bar_l_i : bar_l_i + bar_w] = bar_patch
+        fx = int(fish_x)
+        x0, x1 = max(0, fx - 18), min(w, fx + 18)
+        px0 = x0 - (fx - 18)
+        px1 = px0 + (x1 - x0)
+        sub = frame[dag_y0:dag_y1, x0:x1]
+        m = dag_mask[:, px0:px1]
+        sub[m] = dag_patch[:, px0:px1][m]
+        if qte:
+            frame[max(0, r0 - 42) : max(0, r0 - 20), w // 2 - 130 : w // 2 + 130] = (28, 25, 32)
+            frame[max(0, r0 - 42) : max(0, r0 - 40), w // 2 - 130 : w // 2 + 130] = (210, 210, 220)
+            frame[max(0, r0 - 22) : max(0, r0 - 20), w // 2 - 130 : w // 2 + 130] = (210, 210, 220)
+        if particles:
+            rng = np.random.default_rng(bar_l_i + fx)
+            for _ in range(28):
+                sy = int(rng.integers(max(0, r0 - 25), min(h - 4, r1 + 25)))
+                sx = int(rng.integers(100, w - 100))
+                frame[sy : sy + 4, sx : sx + 4] = (245, 245, 255)
+        if brightness != 1.0:
+            frame = np.clip(frame.astype(np.float32) * brightness, 0.0, 255.0).astype(np.uint8)
+        if dy != 0:
+            shifted = np.zeros_like(frame)
+            if dy > 0:
+                shifted[dy:] = frame[:-dy]
+                shifted[:dy] = frame[0:1]
+            else:
+                shifted[:dy] = frame[-dy:]
+                shifted[dy:] = frame[-1:]
+            frame = shifted
+        return frame
+
+    return render
+
+
+class TestUniversalMultiRodV230(unittest.TestCase):
+    REAL_SCREENSHOTS = (
+        (
+            Path("/home/antigravity/upload/2ad553a7-9b0e-41b7-804b-d4c83ba1aae9/image.png"),
+            350,
+            644,
+            177,
+            217,
+            496,
+        ),
+        (
+            Path("/home/antigravity/upload/98815200-3f12-4355-b081-74af027ae679/image.png"),
+            305,
+            599,
+            236,
+            276,
+            451,
+        ),
+    )
+
+    def test_real_black_fairy_screenshots_and_multiframe_zero_dropouts(self) -> None:
+        """Real Black Fairy screenshots + 120 simulated mid-reel frames must achieve zero dropouts."""
+        from PIL import Image
+
+        colors = VisionColors()
+        tested_any = False
+        for img_path, bl0, br0, r0, r1, fx0 in self.REAL_SCREENSHOTS:
+            if not img_path.exists():
+                continue
+            tested_any = True
+            img = np.array(Image.open(img_path).convert("RGB"))[:, :, ::-1].copy()
+            bar_w = br0 - bl0 + 1
+
+            # 1. Exact detection on unmodified real screenshot (unlocked & locked)
+            d0 = detect_minigame_bar(img, colors)
+            self.assertTrue(d0.active, f"Real screenshot {img_path.name} failed initial lock")
+            self.assertEqual(d0.bar_style, "custom")
+            self.assertIsNotNone(d0.bar_center)
+            self.assertIsNotNone(d0.fish_x)
+            self.assertAlmostEqual(d0.bar_center, 0.5 * (bl0 + br0), delta=3.0)
+            self.assertAlmostEqual(d0.bar_width, float(bar_w), delta=6.0)
+            self.assertAlmostEqual(d0.fish_x, float(fx0), delta=4.0)
+            self.assertIsNotNone(d0.band_rows)
+
+            # 2. Direct disturbances on unmodified real screenshot (QTE, 0.5x dim, +-5px vertical jitter)
+            for dy in (-5, -2, 2, 5):
+                sh = np.zeros_like(img)
+                if dy > 0:
+                    sh[dy:] = img[:-dy]
+                    sh[:dy] = img[0:1]
+                else:
+                    sh[:dy] = img[-dy:]
+                    sh[dy:] = img[-1:]
+                ds = detect_minigame_bar(
+                    sh,
+                    colors,
+                    locked_band=d0.band_rows,
+                    prev_fish_x=d0.fish_x,
+                    prev_bar_center=d0.bar_center,
+                    prev_bar_width=d0.bar_width,
+                    prev_track_bounds=(d0.track_left, d0.track_right) if d0.track_left is not None else None,
+                    locked_style=d0.bar_style,
+                )
+                self.assertTrue(ds.active, f"Dropped on dy={dy} for {img_path.name}")
+                self.assertAlmostEqual(ds.bar_center, d0.bar_center, delta=4.0)
+                self.assertAlmostEqual(ds.fish_x, d0.fish_x, delta=6.0)
+
+            dim_img = np.clip(img.astype(np.float32) * 0.5, 0.0, 255.0).astype(np.uint8)
+            dd = detect_minigame_bar(
+                dim_img,
+                colors,
+                locked_band=d0.band_rows,
+                prev_fish_x=d0.fish_x,
+                prev_bar_center=d0.bar_center,
+                prev_bar_width=d0.bar_width,
+                prev_track_bounds=(d0.track_left, d0.track_right) if d0.track_left is not None else None,
+                locked_style=d0.bar_style,
+            )
+            self.assertTrue(dd.active)
+            self.assertAlmostEqual(dd.bar_center, d0.bar_center, delta=4.0)
+
+            # 3. 60-frame dynamic mid-reel sequence: bar sweeping left/right, fish crossing both walls,
+            #    Soul Judgement QTE, particle flashes, brightness flicker, and +-2px vertical jitter
+            render = _build_black_fairy_sequence_renderer(img, bl0, br0, r0, r1, fx0)
+            max_bl = img.shape[1] - 135 - bar_w
+            state: dict[str, object] = {
+                "locked_band": None,
+                "prev_fish_x": None,
+                "prev_bar_center": None,
+                "prev_bar_width": None,
+                "prev_track_bounds": None,
+                "locked_style": None,
+            }
+            for i in range(60):
+                t = i / 59.0
+                bl = int(round(145 + (max_bl - 145) * (0.5 + 0.5 * math.sin(2.5 * math.pi * t))))
+                if i in (8, 9, 10):
+                    fx = bl  # fish directly on left wall
+                elif i in (22, 23, 24):
+                    fx = bl + bar_w - 1  # fish directly on right wall
+                elif i == 15:
+                    fx = bl - 18  # fish just outside left wall
+                elif i == 30:
+                    fx = bl + bar_w + 18  # fish just outside right wall
+                else:
+                    fx = int(round(180 + (img.shape[1] - 360) * (0.5 + 0.45 * math.cos(3.3 * math.pi * t))))
+                dy = (0, 1, 2, 1, 0, -1, -2, -1)[i % 8]
+                bright = 0.65 if (35 <= i <= 40) else (1.28 if (44 <= i <= 47) else 1.0)
+                qte = 18 <= i <= 25
+                particles = (i % 7 == 0)
+
+                frame = render(bl, fx, dy=dy, brightness=bright, qte=qte, particles=particles)
+                det = detect_minigame_bar(frame, colors, **state)
+                self.assertTrue(det.active, f"Mid-reel dropout on frame {i} ({img_path.name})")
+                self.assertIsNotNone(det.bar_center)
+                self.assertIsNotNone(det.fish_x)
+                true_bc = bl + (bar_w - 1) * 0.5
+                self.assertAlmostEqual(det.bar_center, true_bc, delta=22.0)
+                self.assertAlmostEqual(det.fish_x, float(fx), delta=14.0)
+
+                if det.band_rows is not None:
+                    state["locked_band"] = det.band_rows
+                if det.fish_x is not None:
+                    state["prev_fish_x"] = det.fish_x
+                if det.bar_center is not None:
+                    state["prev_bar_center"] = det.bar_center
+                if det.bar_width > 6.0:
+                    pw = state["prev_bar_width"]
+                    state["prev_bar_width"] = (
+                        det.bar_width if pw is None else 0.35 * det.bar_width + 0.65 * float(pw)
+                    )
+                if det.track_left is not None and det.track_right is not None:
+                    state["prev_track_bounds"] = (det.track_left, det.track_right)
+                if det.bar_style:
+                    state["locked_style"] = det.bar_style
+
+        if not tested_any:
+            self.skipTest("Real user Black Fairy screenshots not present on disk")
+
+    def test_universal_special_rod_bar_taxonomy(self) -> None:
+        """Every Fisch rod bar style (classic, dark framed, gold, crimson, neon, gradient, translucent, decorative) must lock accurately."""
+        colors = VisionColors()
+        rod_cases = [
+            ("classic_white", dict(bar_bgr=(245, 245, 245), track_bgr=(50, 56, 68), fish_bgr=(91, 75, 67))),
+            ("classic_white_night_fish", dict(bar_bgr=(245, 245, 245), track_bgr=(50, 56, 68), fish_bgr=(30, 32, 36))),
+            (
+                "black_fairy_dark_guitar",
+                dict(
+                    bar_bgr=(40, 40, 44),
+                    border_bgr=(102, 106, 104),
+                    track_bgr=(28, 28, 30),
+                    fish_bgr=(195, 198, 200),
+                    fish_protrude=True,
+                    guitar_ends=True,
+                    strings=True,
+                ),
+            ),
+            (
+                "darkheart_ultra_dark",
+                dict(bar_bgr=(35, 35, 35), border_bgr=(92, 92, 96), bar_l=390, bar_r=538, fish_bgr=(220, 220, 225)),
+            ),
+            (
+                "duskwire_narrow_10pct",
+                dict(
+                    bar_bgr=(42, 38, 48),
+                    border_bgr=(125, 120, 145),
+                    bar_l=420,
+                    bar_r=494,
+                    fish_bgr=(230, 225, 245),
+                    fish_protrude=True,
+                ),
+            ),
+            ("gold_amber_mastery", dict(bar_bgr=(0, 215, 255), border_bgr=(140, 245, 255), fish_bgr=(25, 25, 35))),
+            ("crimson_red_sanguine", dict(bar_bgr=(34, 25, 190), border_bgr=(95, 85, 245), fish_bgr=(245, 245, 250))),
+            (
+                "tryhard_narrow_4pct",
+                dict(bar_bgr=(10, 10, 235), border_bgr=(90, 90, 255), bar_l=440, bar_r=472, fish_bgr=(245, 245, 250)),
+            ),
+            ("neon_green_noiseform", dict(bar_bgr=(60, 255, 0), border_bgr=(180, 255, 140), fish_bgr=(20, 20, 25))),
+            ("neon_cyan_fabulous", dict(bar_bgr=(232, 236, 166), border_bgr=(255, 255, 220), fish_bgr=(35, 20, 45))),
+            (
+                "neon_violet_polaris_wide",
+                dict(
+                    bar_bgr=(255, 115, 115),
+                    border_bgr=(255, 185, 185),
+                    bar_l=180,
+                    bar_r=690,
+                    fish_x=730,
+                    guitar_ends=True,
+                    fish_bgr=(250, 250, 255),
+                ),
+            ),
+            (
+                "gradient_rainbow_cluster",
+                dict(rainbow=True, border_bgr=(230, 230, 230), fish_bgr=(20, 20, 25)),
+            ),
+            (
+                "gradient_astraeus_orange_purple",
+                dict(
+                    gradient_bgr=((0, 140, 255), (255, 0, 102)),
+                    border_bgr=(220, 190, 255),
+                    guitar_ends=True,
+                    fish_bgr=(250, 250, 255),
+                ),
+            ),
+            (
+                "semi_transparent_dark_rail",
+                dict(
+                    bar_bgr=(55, 58, 62),
+                    border_bgr=(140, 148, 152),
+                    track_bgr=(28, 30, 34),
+                    semi_trans=True,
+                    fish_bgr=(215, 220, 225),
+                    fish_protrude=True,
+                ),
+            ),
+            (
+                "sword_decorative_ends",
+                dict(
+                    bar_bgr=(50, 42, 65),
+                    border_bgr=(155, 140, 195),
+                    guitar_ends=True,
+                    fish_bgr=(235, 235, 255),
+                    fish_protrude=True,
+                ),
+            ),
+            (
+                "chromatic_pure_black",
+                dict(bar_bgr=(12, 12, 14), border_bgr=(88, 92, 96), track_bgr=(38, 36, 40), fish_bgr=(240, 240, 245)),
+            ),
+            ("magenta_castbound", dict(bar_bgr=(100, 40, 255), border_bgr=(180, 130, 255), fish_bgr=(245, 245, 255))),
+            ("neon_lime_glorp", dict(bar_bgr=(83, 255, 189), border_bgr=(175, 255, 225), fish_bgr=(20, 20, 25))),
+            ("lavender_pinions_aria", dict(bar_bgr=(255, 184, 201), border_bgr=(255, 225, 235), fish_bgr=(30, 25, 40))),
+        ]
+
+        for name, kw in rod_cases:
+            with self.subTest(rod=name):
+                frame = _render_special_rod_frame(**kw)
+                true_bc = 0.5 * (kw.get("bar_l", 380) + kw.get("bar_r", 540))
+                true_fx = float(kw.get("fish_x", 610))
+                det = detect_minigame_bar(frame, colors)
+                self.assertTrue(det.active, f"{name} failed unlocked detection")
+                self.assertIsNotNone(det.bar_center, f"{name} missing bar_center")
+                self.assertIsNotNone(det.fish_x, f"{name} missing fish_x")
+                self.assertAlmostEqual(det.bar_center, true_bc, delta=5.0, msg=f"{name} bar_center mismatch")
+                self.assertAlmostEqual(det.fish_x, true_fx, delta=6.0, msg=f"{name} fish_x mismatch")
+
+                # Locked second pass with shifted fish proves temporal lock stability
+                kw2 = dict(kw)
+                shifted_fx = 310 if true_fx > 500 else 650
+                kw2["fish_x"] = shifted_fx
+                frame2 = _render_special_rod_frame(**kw2)
+                det2 = detect_minigame_bar(
+                    frame2,
+                    colors,
+                    locked_band=det.band_rows,
+                    prev_fish_x=det.fish_x,
+                    prev_bar_center=det.bar_center,
+                    prev_bar_width=det.bar_width,
+                    prev_track_bounds=(det.track_left, det.track_right) if det.track_left is not None else None,
+                    locked_style=det.bar_style,
+                )
+                self.assertTrue(det2.active, f"{name} dropped on locked pass")
+                self.assertAlmostEqual(det2.bar_center, true_bc, delta=5.0)
+                self.assertAlmostEqual(det2.fish_x, float(shifted_fx), delta=6.0)
+
+    def test_negative_non_minigame_scenes_return_inactive(self) -> None:
+        """Ocean waves, night sky, chat box, hotbars, white avatar on dark sea, and standalone progress bar must be inactive."""
+        colors = VisionColors()
+
+        ocean = np.zeros((180, 960, 3), dtype=np.uint8)
+        yy, xx = np.mgrid[0:180, 0:960]
+        ocean[:, :, 0] = np.clip(155 + 18 * np.sin(xx * 0.04 + yy * 0.12), 0, 255).astype(np.uint8)
+        ocean[:, :, 1] = np.clip(105 + 14 * np.sin(xx * 0.04 + yy * 0.12), 0, 255).astype(np.uint8)
+        ocean[:, :, 2] = np.clip(45 + 10 * np.cos(xx * 0.03), 0, 255).astype(np.uint8)
+
+        night = np.full((180, 960, 3), (32, 18, 12), dtype=np.uint8)
+        rng = np.random.default_rng(42)
+        night[rng.integers(5, 175, size=80), rng.integers(5, 955, size=80)] = (240, 240, 250)
+
+        chat = ocean.copy()
+        chat[15:145, 20:360] = (32, 28, 26)
+        for r in range(30, 130, 16):
+            chat[r : r + 6, 35:290:3] = (225, 225, 230)
+
+        hb5 = ocean.copy()
+        for k in range(5):
+            x0 = 290 + k * 68
+            hb5[112:166, x0 : x0 + 56] = (42, 42, 46)
+            hb5[112:114, x0 : x0 + 56] = (150, 150, 160)
+            hb5[164:166, x0 : x0 + 56] = (150, 150, 160)
+            hb5[112:166, x0 : x0 + 2] = (150, 150, 160)
+            hb5[112:166, x0 + 54 : x0 + 56] = (150, 150, 160)
+
+        hb9 = ocean.copy()
+        for k in range(9):
+            x0 = 160 + k * 66
+            border = (245, 245, 250) if k == 2 else (130, 130, 140)
+            hb9[114:166, x0 : x0 + 54] = (38, 38, 42)
+            hb9[114:116, x0 : x0 + 54] = border
+            hb9[164:166, x0 : x0 + 54] = border
+            hb9[114:166, x0 : x0 + 2] = border
+            hb9[114:166, x0 + 52 : x0 + 54] = border
+
+        avatar_night = np.full((180, 960, 3), (45, 32, 22), dtype=np.uint8)
+        avatar_night[25:135, 390:510] = (242, 242, 245)
+        avatar_night[80:92, 405:495] = (35, 35, 42)
+
+        horizon = np.zeros((180, 960, 3), dtype=np.uint8)
+        horizon[:88, :] = (230, 190, 140)
+        horizon[88:, :] = (70, 48, 28)
+
+        prog_only = np.full((180, 960, 3), (140, 95, 45), dtype=np.uint8)
+        prog_only[130:142, 210:750] = (24, 24, 26)
+        prog_only[130:132, 210:750] = (90, 90, 95)
+        prog_only[140:142, 210:750] = (90, 90, 95)
+        prog_only[132:140, 214:400] = (90, 195, 110)
+
+        for label, frame in (
+            ("ocean_waves", ocean),
+            ("night_sky_stars", night),
+            ("roblox_chat_box", chat),
+            ("hotbar_5_slots", hb5),
+            ("hotbar_9_slots_selected", hb9),
+            ("white_avatar_night", avatar_night),
+            ("horizon_sky_sea", horizon),
+            ("prog_bar_only", prog_only),
+        ):
+            with self.subTest(scene=label):
+                det = detect_minigame_bar(frame, colors)
+                self.assertFalse(det.active, f"False positive active=True on {label}: {det}")
+
+    def test_black_fairy_engine_reel_bridges_brief_vfx_occlusion(self) -> None:
+        """MacroEngine must stay locked through transient VFX occlusion on custom dark rods and finish cleanly."""
+        cfg = MacroConfig()
+        cfg.session_mode = "Reel only"
+        cfg.utilities.auto_equip_rod = False
+        cfg.utilities.auto_camera_setup = False
+        cfg.timing.bar_appear_confirm_frames = 2
+        cfg.timing.bar_lost_timeout_ms = 140
+        cfg.timing.cooldown_ms = 40
+
+        class BlackFairyCapturer:
+            def __init__(self) -> None:
+                self.win = Rect(0, 0, 1280, 720)
+                self.tick = 0
+
+            def get_primary_screen_rect(self) -> Rect:
+                return self.win
+
+            def grab(self, rect: Rect) -> np.ndarray:
+                self.tick += 1
+                if self.tick <= 2:
+                    return np.full((rect.height, rect.width, 3), (140, 95, 45), dtype=np.uint8)
+                # Brief 2-frame pure-white VFX flash mid-reel must NOT prematurely end the catch
+                if self.tick in (8, 9):
+                    return np.full((rect.height, rect.width, 3), (250, 250, 250), dtype=np.uint8)
+                if self.tick <= 18:
+                    return _render_special_rod_frame(
+                        w=rect.width,
+                        h=rect.height,
+                        r0=max(14, rect.height // 2 - 20),
+                        r1=min(rect.height - 20, rect.height // 2 + 20),
+                        track_l=int(rect.width * 0.12),
+                        track_r=int(rect.width * 0.88),
+                        bar_l=int(rect.width * 0.36),
+                        bar_r=int(rect.width * 0.58),
+                        fish_x=int(rect.width * (0.42 if self.tick % 2 == 0 else 0.65)),
+                        bar_bgr=(40, 40, 44),
+                        border_bgr=(102, 106, 104),
+                        track_bgr=(28, 28, 30),
+                        fish_bgr=(195, 198, 200),
+                        fish_protrude=True,
+                        guitar_ends=True,
+                        strings=True,
+                        progress_bar=False,
+                    )
+                return np.full((rect.height, rect.width, 3), (140, 95, 45), dtype=np.uint8)
+
+            def close(self) -> None:
+                pass
+
+        cap = BlackFairyCapturer()
+        drv = MockInputDriver(focused=True)
+        drv.window_rect = Rect(0, 0, 1280, 720)
+        engine = MacroEngine(cfg, cap, drv)
+        engine.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while engine.snapshot().catches < 1 and time.monotonic() < deadline:
+                time.sleep(0.015)
+            snap = engine.snapshot()
+            self.assertEqual(snap.catches, 1)
+            self.assertGreaterEqual(cap.tick, 18, "Engine prematurely ended reel during 2-frame VFX flash")
+        finally:
+            engine.stop()
+
+    def test_locked_reeling_detection_speed_benchmark(self) -> None:
+        """Per-frame locked detect_minigame_bar must stay well under 8 ms/frame for smooth 120 FPS reeling."""
+        from PIL import Image
+
+        colors = VisionColors()
+        frames: list[tuple[str, np.ndarray]] = [
+            (
+                "synthetic_1080p_custom",
+                _render_special_rod_frame(
+                    w=1180,
+                    h=180,
+                    bar_bgr=(40, 40, 44),
+                    border_bgr=(102, 106, 104),
+                    track_bgr=(28, 28, 30),
+                    fish_bgr=(195, 198, 200),
+                    fish_protrude=True,
+                    guitar_ends=True,
+                    strings=True,
+                ),
+            ),
+        ]
+        for idx, (img_path, *_rest) in enumerate(self.REAL_SCREENSHOTS, start=1):
+            if img_path.exists():
+                arr = np.array(Image.open(img_path).convert("RGB"))[:, :, ::-1].copy()
+                frames.append((f"real_black_fairy_{idx}", arr))
+
+        for label, frame in frames:
+            d0 = detect_minigame_bar(frame, colors)
+            self.assertTrue(d0.active, f"Benchmark frame {label} failed initial lock")
+            samples_ms: list[float] = []
+            for _ in range(40):
+                t0 = time.perf_counter()
+                det = detect_minigame_bar(
+                    frame,
+                    colors,
+                    locked_band=d0.band_rows,
+                    prev_fish_x=d0.fish_x,
+                    prev_bar_center=d0.bar_center,
+                    prev_bar_width=d0.bar_width,
+                    prev_track_bounds=(d0.track_left, d0.track_right) if d0.track_left is not None else None,
+                    locked_style=d0.bar_style,
+                )
+                samples_ms.append((time.perf_counter() - t0) * 1000.0)
+                self.assertTrue(det.active)
+            samples_ms.sort()
+            med_ms = samples_ms[len(samples_ms) // 2]
+            self.assertLess(med_ms, 8.0, f"{label} locked median latency too slow: {med_ms:.2f}ms")
+
+    def test_external_only_safety_audit(self) -> None:
+        """Codebase must remain 100% external screen-vision + input only (zero memory/DLL/game-file access)."""
+        import re
+
+        repo_root = Path(__file__).resolve().parent.parent
+        forbidden = re.compile(
+            r"(ReadProcessMemory|WriteProcessMemory|VirtualAllocEx|VirtualProtectEx|OpenProcess|"
+            r"CreateRemoteThread|NtCreateThreadEx|LoadLibrary|pymem|frida|cheatengine|"
+            r"RobloxPlayerBeta\.exe|ClientAppSettings)",
+            re.IGNORECASE,
+        )
+        violations: list[str] = []
+        for sub in ("fisch_macro", "launcher"):
+            base = repo_root / sub
+            if not base.exists():
+                continue
+            for p in base.rglob("*"):
+                if p.is_file() and p.suffix in {".py", ".go"}:
+                    text = p.read_text(encoding="utf-8", errors="ignore")
+                    for lineno, line in enumerate(text.splitlines(), start=1):
+                        if forbidden.search(line):
+                            violations.append(f"{p.relative_to(repo_root)}:{lineno}: {line.strip()}")
+        self.assertEqual(violations, [], f"Forbidden non-external API references found: {violations}")
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

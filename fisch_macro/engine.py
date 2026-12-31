@@ -981,15 +981,43 @@ class MacroEngine:
         reel_rect = cfg.reel_roi.to_rect(win_rect)
         self._controller.reset()
 
+        # Seed initial temporal lock from bite-confirmation frame when geometry matches
+        locked_band: Optional[Tuple[int, int]] = None
+        prev_fish_x: Optional[float] = None
+        prev_bar_center: Optional[float] = None
+        prev_bar_width: Optional[float] = None
+        prev_track_bounds: Optional[Tuple[float, float]] = None
+        locked_style: Optional[str] = None
         with self._lock:
+            seed = self._last_detection
+            if seed is not None and seed.active:
+                if (
+                    seed.band_rows is not None
+                    and 0 <= seed.band_rows[0] < seed.band_rows[1] < reel_rect.height
+                ):
+                    locked_band = seed.band_rows
+                if seed.fish_x is not None and 0.0 <= seed.fish_x <= float(reel_rect.width):
+                    prev_fish_x = seed.fish_x
+                if seed.bar_center is not None and 0.0 <= seed.bar_center <= float(reel_rect.width):
+                    prev_bar_center = seed.bar_center
+                if seed.bar_width > 6.0 and seed.bar_width <= float(reel_rect.width):
+                    prev_bar_width = seed.bar_width
+                if (
+                    seed.track_left is not None
+                    and seed.track_right is not None
+                    and seed.track_width > 20.0
+                    and seed.track_right <= float(reel_rect.width) + 2.0
+                ):
+                    prev_track_bounds = (seed.track_left, seed.track_right)
+                if seed.bar_style:
+                    locked_style = seed.bar_style
             self._set_state(MacroState.REELING, "Reeling minigame active")
 
         target_dt = 1.0 / max(20, cfg.timing.reel_fps)
         start = time.monotonic()
         prev_time = start
         last_seen_bar = start
-        locked_band: Optional[Tuple[int, int]] = None
-        prev_fish_x: Optional[float] = None
+        last_eff_track_w = float(reel_rect.width)
         frames = 0
         fps_window_start = start
 
@@ -1008,6 +1036,10 @@ class MacroEngine:
                     cfg.colors,
                     locked_band=locked_band,
                     prev_fish_x=prev_fish_x,
+                    prev_bar_center=prev_bar_center,
+                    prev_bar_width=prev_bar_width,
+                    prev_track_bounds=prev_track_bounds,
+                    locked_style=locked_style,
                 )
 
                 if det.active:
@@ -1016,6 +1048,19 @@ class MacroEngine:
                         locked_band = det.band_rows
                     if det.fish_x is not None:
                         prev_fish_x = det.fish_x
+                    if det.bar_center is not None:
+                        prev_bar_center = det.bar_center
+                    if det.bar_width > 6.0:
+                        if prev_bar_width is None:
+                            prev_bar_width = det.bar_width
+                        else:
+                            # Smooth EMA adapts to dynamic-width rods while filtering 1-frame glitches
+                            prev_bar_width = 0.35 * det.bar_width + 0.65 * prev_bar_width
+                    if det.track_left is not None and det.track_right is not None and det.track_width > 20.0:
+                        prev_track_bounds = (det.track_left, det.track_right)
+                    if det.bar_style:
+                        locked_style = det.bar_style
+
                     if det.track_left is not None and det.track_width > 20.0:
                         adj_fish = (det.fish_x - det.track_left) if det.fish_x is not None else None
                         adj_bar = (det.bar_center - det.track_left) if det.bar_center is not None else None
@@ -1024,6 +1069,7 @@ class MacroEngine:
                         adj_fish = det.fish_x
                         adj_bar = det.bar_center
                         eff_track_w = float(reel_rect.width)
+                    last_eff_track_w = eff_track_w
 
                     decision = self._controller.update(
                         fish_x=adj_fish,
@@ -1049,6 +1095,22 @@ class MacroEngine:
                     if lost_ms >= cfg.timing.bar_lost_timeout_ms:
                         self._log("Minigame completed")
                         return True
+                    # Bridge transient VFX flashes (lasers/slashes/QTE) with controller occlusion coasting
+                    coast_limit = min(float(cfg.pd.occlusion_hold_ms), cfg.timing.bar_lost_timeout_ms * 0.75)
+                    if lost_ms < coast_limit and prev_bar_center is not None:
+                        decision = self._controller.update(
+                            fish_x=None,
+                            bar_x=None,
+                            roi_width=last_eff_track_w,
+                            dt=dt,
+                            bar_width=prev_bar_width or 0.0,
+                        )
+                        self._input.set_mouse_left(decision.hold_left_mouse)
+                        with self._lock:
+                            self._last_decision = decision
+                    elif lost_ms >= 220.0:
+                        # Reset locked style after sustained miss in case lighting/phase shifted drastically
+                        locked_style = None
 
                 frames += 1
                 elapsed_fps = loop_start - fps_window_start
